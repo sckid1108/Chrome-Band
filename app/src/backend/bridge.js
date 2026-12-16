@@ -2,6 +2,7 @@
 // and the Chrome-Band MV3 Extension. 100% portable (zero Windows Registry edits).
 
 import { canonicalizeUrl, extractDomain, isStorableUrl } from './url.js';
+import { validateAndIndexChromeBookmarkTree } from './bookmark-tree.js';
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -193,7 +194,7 @@ export class ExtensionBridge {
     this.onStateChange(this.getLiveState());
   }
 
-  confirmProfileReplacement(profileId, { forceDiscardPending = false } = {}) {
+  confirmProfileReplacement(profileId, { forceDiscardPending = false, onBeforeActivate = null } = {}) {
     const clean = String(profileId || '').trim();
     if (!clean) throw new Error('Profile ID is required');
     const prevProfile = this.db.getSetting('paired_profile_id', '');
@@ -201,14 +202,12 @@ export class ExtensionBridge {
       const counts = this.db.countSyncOps(prevProfile);
       if (counts.total > 0 && !forceDiscardPending) {
         throw new Error(
-          `Cannot switch Chrome profile while ${counts.total} unresolved bookmark sync operation(s) remain for profile "${prevProfile}". Sync or dismiss them first.`
+          `Cannot switch Chrome profile while ${counts.total} unresolved bookmark sync operation(s) remain for profile "${prevProfile}". Resolve or dismiss them in Settings first.`
         );
       }
-      // Archive previous profile's mirror (leaving its annotations preserved for switch-back)
-      this.db.archiveProfileMirror(prevProfile);
     }
-    this.db.setSetting('paired_profile_id', clean);
-    this.db.restoreProfileMirror(clean);
+    // H02 (Review v3): Archive previous mirror, activate new profile, and restore target mirror in ONE atomic SQLite transaction!
+    this.db.switchPairedProfileAtomic(prevProfile, clean, { onBeforeActivate });
     this.pendingProfileConflict = null;
     this.activeProfileId = null;
     this.disconnectAll(4002, 'Profile replaced — reconnect to sync');
@@ -487,8 +486,9 @@ export class ExtensionBridge {
       }
 
       if (!pairedProfile) {
-        this.db.setSetting('paired_profile_id', incomingProfile);
-        this.db.adoptUnownedProfileRecords(incomingProfile);
+        // C02 (Review v3): Atomically record initial profile & adopt ONLY strictly local never-paired creations;
+        // ownerless remote-ID operations stay quarantined in 'review' and are NEVER replayed onto the first connecting profile!
+        this.db.pairInitialProfileAtomic(incomingProfile);
       } else if (pairedProfile !== incomingProfile) {
         // Different Chrome profile attempted to connect! Reject and surface confirmation conflict.
         this.pendingProfileConflict = {
@@ -779,39 +779,68 @@ export class ExtensionBridge {
     return { ok: false, missingLocal: true };
   }
 
-  // H02: Reconcile uncertain creates against one verified Chrome tree snapshot BEFORE normal import!
-  // Distinguishes: unambiguous 1 match (bind), >=2 ambiguous matches (review), 0 matches (safe to retry).
+  // C01 + H01 (Review v3): Validate Chrome tree FIRST using shared pure validator & O(N) index.
+  // Never infer deletion authority from a name/URL match; never re-create blindly on invalid/absent reads.
   async _reconcileUncertainCreatesWithTree(tree, expectedOwner) {
-    if (!Array.isArray(tree) || tree.length === 0) {
-      return { treeOk: false, boundCount: 0, ambiguousCount: 0, confirmedUncreatedIds: new Set() };
+    const validated = validateAndIndexChromeBookmarkTree(tree);
+    if (!validated.ok) {
+      return {
+        treeOk: false,
+        reason: validated.reason,
+        boundCount: 0,
+        ambiguousCount: 0,
+        reviewCount: 0,
+        confirmedUncreatedIds: new Set(),
+      };
     }
-    const nodes = flattenChromeTreeNodes(tree);
+
     const uncertainOps = this.db
       .listSyncOps({ includeFailed: false, ownerProfileId: expectedOwner })
       .filter((o) => o.op === 'bookmarks.create' && o.status === 'uncertain');
 
     let boundCount = 0;
     let ambiguousCount = 0;
+    let reviewCount = 0;
     const confirmedUncreatedIds = new Set();
 
     for (const item of uncertainOps) {
       if (!item.localId) {
-        this.db.markSyncOpStatus(item.id, { status: 'review', lastError: 'Legacy unbound create requires review', incrementAttempt: false });
+        this.db.markSyncOpStatus(item.id, {
+          status: 'review',
+          lastError: 'Legacy unbound create requires review',
+          incrementAttempt: false,
+        });
+        reviewCount++;
         continue;
       }
+
+      // C01 (Review v3): If the local entity was deleted during an uncertain/timed-out create,
+      // NEVER guess a matching Chrome node and NEVER emit a compensating delete/removeTree!
+      const localEntity =
+        item.entityType === 'folder'
+          ? this.db.getFolder(item.localId)
+          : this.db.getItem(item.localId);
+      if (!localEntity || item.deletedLocally) {
+        this.db.markSyncOpStatus(item.id, {
+          status: 'review',
+          lastError: `Local ${item.entityType || 'bookmark'} was deleted while create status was uncertain — manual review required (automatic remote delete blocked)`,
+          incrementAttempt: false,
+        });
+        reviewCount++;
+        continue;
+      }
+
       const parentRes = await this._resolveChromeParentForOp(item);
       if (!parentRes.ok) continue;
 
       const isFolder = item.entityType === 'folder' || !item.payload?.url;
       const wantTitle = String(item.payload?.title || '').trim();
-      const wantUrl = String(item.payload?.url || '').trim();
+      const wantUrl = isFolder ? '' : String(item.payload?.url || '').trim();
+      const lookupKey = `${isFolder ? 'F' : 'I'}|${String(parentRes.parentId)}|${wantTitle}|${wantUrl}`;
+      const rawCandidates = validated.byKey.get(lookupKey) || [];
 
       const matches = [];
-      for (const n of nodes) {
-        if (n.isFolder !== isFolder) continue;
-        if (n.parentId !== String(parentRes.parentId)) continue;
-        if (n.title.trim() !== wantTitle) continue;
-        if (!isFolder && n.url.trim() !== wantUrl) continue;
+      for (const n of rawCandidates) {
         const alreadyBound = isFolder
           ? this.db.getFolderByChromeId(n.id)
           : this.db.getItemByChromeId(n.id);
@@ -819,14 +848,17 @@ export class ExtensionBridge {
       }
 
       if (matches.length === 1) {
-        this.db.bindChromeIdAndDeleteSyncOp({
+        // Only bind an existing still-live local row — confirmedCreation: false guarantees zero auto-deletion!
+        const bindRes = this.db.bindChromeIdAndDeleteSyncOp({
           syncOpId: item.id,
           entityType: item.entityType,
           localId: item.localId,
           chromeBookmarkId: matches[0].id,
           expectedRevision: item.revision,
+          confirmedCreation: false,
         });
-        boundCount++;
+        if (bindRes?.bound) boundCount++;
+        else if (bindRes?.reviewRequired) reviewCount++;
       } else if (matches.length > 1) {
         // Ambiguous: preserve for user review rather than guessing or duplicating!
         this.db.markSyncOpStatus(item.id, {
@@ -836,11 +868,18 @@ export class ExtensionBridge {
         });
         ambiguousCount++;
       } else {
-        confirmedUncreatedIds.add(item.id);
+        // H01 (Review v3): Even on a valid tree, absence at the original name/parent cannot distinguish
+        // an unexecuted write from a renamed/moved node — keep for review instead of issuing a blind 2nd create!
+        this.db.markSyncOpStatus(item.id, {
+          status: 'review',
+          lastError: 'Timed-out create was not found at expected parent/name — review before retrying or dismissing',
+          incrementAttempt: false,
+        });
+        reviewCount++;
       }
     }
 
-    return { treeOk: true, boundCount, ambiguousCount, confirmedUncreatedIds };
+    return { treeOk: true, boundCount, ambiguousCount, reviewCount, confirmedUncreatedIds };
   }
 
   async _flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync = false } = {}) {
@@ -856,7 +895,7 @@ export class ExtensionBridge {
     let cachedTreeForReconcile = null;
     let confirmedUncreatedIds = new Set();
 
-    // H02: One reconciliation pass per flush batch if any uncertain creates exist!
+    // H01/H02: One validated reconciliation pass per flush batch if any uncertain creates exist!
     const initialOps = this.db.listSyncOps({ includeFailed: false, ownerProfileId: expectedOwner });
     if (initialOps.some((o) => o.op === 'bookmarks.create' && o.status === 'uncertain')) {
       try {
@@ -865,6 +904,17 @@ export class ExtensionBridge {
           return { flushed: 0, failed: 0, skipped: 0, remaining: this.db.countSyncOps(expectedOwner).pending };
         }
         const rec = await this._reconcileUncertainCreatesWithTree(cachedTreeForReconcile, expectedOwner);
+        if (!rec.treeOk) {
+          // H01 (Review v3): Incomplete/partial tree -> abort flush with zero new writes, keeping uncertain ops intact!
+          return {
+            flushed,
+            failed,
+            skipped,
+            remaining: this.db.countSyncOps(expectedOwner).pending,
+            reconcileFailed: true,
+            reason: rec.reason,
+          };
+        }
         flushed += rec.boundCount;
         confirmedUncreatedIds = rec.confirmedUncreatedIds;
       } catch {
@@ -965,13 +1015,14 @@ export class ExtensionBridge {
               throw new Error('Chrome bookmarks.create did not return an ID');
             }
 
-            // H03: Bind returned Chrome ID atomically — automatically enqueues compensating remove if deleted in flight!
+            // C01/H03: Positive creation ack -> bind returned Chrome ID atomically; compensating delete allowed ONLY here!
             const bindRes = this.db.bindChromeIdAndDeleteSyncOp({
               syncOpId: item.id,
               entityType: item.entityType,
               localId: item.localId,
               chromeBookmarkId: String(created.id),
               expectedRevision: snap.revision,
+              confirmedCreation: true,
             });
             flushed++;
             progressedThisPass = true;
@@ -1006,6 +1057,22 @@ export class ExtensionBridge {
               continue;
             }
             resolvedPayload.parentId = parentRes.parentId;
+          }
+
+          // C01 (Review v3): For compensating folder removeTree, re-read the exact folder first and
+          // REFUSE automatic recursive deletion if it has acquired any children in Chrome!
+          if (item.op === 'bookmarks.removeTree' && item.payload?.compensating && item.payload?.checkEmptyFolder) {
+            const sub = await this.callExtension('bookmarks.getSubTree', { id: targetRes.id }).catch(() => null);
+            const node = Array.isArray(sub) ? sub[0] : sub;
+            if (node && Array.isArray(node.children) && node.children.length > 0) {
+              this.db.markSyncOpStatus(item.id, {
+                status: 'review',
+                lastError: `Refused automatic recursive delete of Chrome folder ${targetRes.id}: folder contains ${node.children.length} child item(s)`,
+                incrementAttempt: false,
+              });
+              failed++;
+              continue;
+            }
           }
 
           this.db.markSyncOpInFlight(item.id, true);

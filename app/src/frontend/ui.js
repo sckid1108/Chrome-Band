@@ -101,9 +101,118 @@ const GROUP_COLOR_MAP = {
   grey: 'badge-ghost',
 };
 
+export function formatMemoryGiB(gibValue) {
+  const n = Number(gibValue);
+  if (!Number.isFinite(n) || n < 0) return '0.00 GiB';
+  return `${n.toFixed(2)} GiB`;
+}
+
+export function formatMemoryGb(gbValue) {
+  return formatMemoryGiB(gbValue);
+}
+
+export function classifyChromeRamLevel(gbValue) {
+  const n = Number(gbValue) || 0;
+  if (n >= 6.0) return 'high';
+  if (n >= 3.0) return 'med';
+  return 'ok';
+}
+
+export function renderChromeRamCard(chromeMemory, live, ramPeakGb = 0) {
+  if (!chromeMemory?.available) return '';
+  const status = String(chromeMemory.status || 'ok');
+  const privGiB = Number(chromeMemory.privateGiB ?? chromeMemory.gb) || 0;
+  const wsGiB = Number(chromeMemory.workingSetGiB ?? chromeMemory.workingSetGb) || 0;
+  const sysGiB = Number(chromeMemory.totalSystemGiB ?? chromeMemory.totalSystemGb) || 0;
+  const wsPct = Number(chromeMemory.workingSetPercentOfSystem ?? chromeMemory.percentOfSystem) || 0;
+  const sampled = Number(chromeMemory.sampledCount ?? chromeMemory.processCount) || 0;
+  const matched = Number(chromeMemory.matchedCount ?? sampled) || 0;
+  const failed = Number(chromeMemory.failedCount) || 0;
+  const lvl = classifyChromeRamLevel(privGiB);
+
+  const badgeCls =
+    lvl === 'high'
+      ? 'bg-error/15 text-error'
+      : lvl === 'med'
+        ? 'bg-warning/15 text-warning'
+        : 'bg-success/15 text-success';
+  const valCls =
+    lvl === 'high' ? 'text-error' : lvl === 'med' ? 'text-warning' : 'text-success';
+  const barCls =
+    lvl === 'high' ? 'bg-error' : lvl === 'med' ? 'bg-warning' : 'bg-success';
+
+  const allTabs = live?.tabs || [];
+  const frozenCount = allTabs.filter((t) => t.discarded).length;
+  const activeCount = Math.max(0, allTabs.length - frozenCount);
+  const discardableCount = allTabs.filter((t) => !t.active && !t.pinned && !t.audible && !t.discarded).length;
+
+  const isCompleteSample = status === 'ok' && sampled > 0;
+  const deltaVsPeak = isCompleteSample ? Math.max(0, (Number(ramPeakGb) || 0) - privGiB) : 0;
+  const deltaBadge =
+    deltaVsPeak >= 0.05
+      ? `<span class="badge badge-xs badge-success badge-soft font-mono tabular-nums" title="Change since session peak (${formatMemoryGiB(ramPeakGb)}) across all Chrome processes">-${formatMemoryGiB(deltaVsPeak)} vs peak</span>`
+      : status === 'partial'
+        ? `<span class="badge badge-xs badge-warning badge-soft" title="Read ${sampled} of ${matched} chrome.exe processes (${failed} inaccessible)">Partial</span>`
+        : '';
+
+  const barWidth = Math.max(sampled > 0 ? 4 : 0, Math.min(100, wsPct));
+  const procText =
+    status === 'partial'
+      ? `${sampled}/${matched} procs`
+      : `${sampled} proc${sampled === 1 ? '' : 's'}`;
+  const sysLabel = sysGiB > 0 ? `WS ${formatMemoryGiB(wsGiB)} / ${Math.round(sysGiB)} GiB` : `WS ${formatMemoryGiB(wsGiB)}`;
+  const tooltip = [
+    `Chrome Private Commit: ${formatMemoryGiB(privGiB)} (${sampled}/${matched} chrome.exe processes)`,
+    `Working Set (incl. shared DLLs): ${formatMemoryGiB(wsGiB)}`,
+    sysGiB > 0 ? `Installed Physical RAM: ${sysGiB.toFixed(1)} GiB (Working Set ${wsPct.toFixed(1)}%)` : '',
+    failed > 0 ? `${failed} process(es) could not be queried` : '',
+    'Units are binary GiB (2^30 bytes), measured locally via Windows kernel32.',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return `
+    <section id="liveChromeRamCard" class="card bg-base-100 border border-base-300 shadow-xs" title="${esc(tooltip)}">
+      <div class="px-2.5 py-2 flex flex-col gap-1.5">
+        <div class="flex items-center justify-between gap-1.5">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="w-6 h-6 rounded-md inline-flex items-center justify-center shrink-0 ${badgeCls}" aria-hidden="true">
+              <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h15A1.5 1.5 0 0 1 21 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-5.8a1 1 0 0 1-.8-.4l-.4-.6a.6.6 0 0 0-1 0l-.4.6a1 1 0 0 1-.8.4H4.5A1.5 1.5 0 0 1 3 15.5v-7Z" />
+                <rect x="6" y="10" width="2.8" height="3.6" rx="0.4" fill="currentColor" stroke="none" />
+                <rect x="10.6" y="10" width="2.8" height="3.6" rx="0.4" fill="currentColor" stroke="none" />
+                <rect x="15.2" y="10" width="2.8" height="3.6" rx="0.4" fill="currentColor" stroke="none" />
+                <path d="M6 17v2.4M8.5 17v2.4M15.5 17v2.4M18 17v2.4" />
+              </svg>
+            </span>
+            <span class="text-[11px] font-semibold opacity-65 shrink-0">Chrome RAM</span>
+            <span class="text-sm font-extrabold font-mono tabular-nums tracking-tight ${valCls}">${esc(formatMemoryGiB(privGiB))}</span>
+            ${deltaBadge}
+          </div>
+          <button
+            type="button"
+            data-action="freeze-inactive-tabs"
+            class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5 text-[11px] shrink-0"
+            ${discardableCount === 0 ? 'disabled' : ''}
+            title="${discardableCount > 0 ? `Discard ${discardableCount} inactive, non-pinned, non-audible Chrome tab(s) from memory (tabs stay in your tab bar and reload when clicked)` : 'No inactive unpinned tabs available to discard'}"
+          >Zzz Discard${discardableCount > 0 ? ` (${discardableCount})` : ''}</button>
+        </div>
+        <div class="w-full h-1.5 rounded-full bg-base-200 overflow-hidden">
+          <div class="h-full rounded-full transition-all duration-200 ${barCls}" style="width:${barWidth.toFixed(1)}%"></div>
+        </div>
+        <div class="flex items-center justify-between gap-2 text-[10px] opacity-60 font-mono tabular-nums">
+          <span class="truncate">${esc(procText)} · ${esc(sysLabel)}</span>
+          <span class="shrink-0">${frozenCount} discarded · ${activeCount} active</span>
+        </div>
+      </div>
+    </section>`;
+}
+
 export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx = {}) {
+  const ramCardHtml = renderChromeRamCard(semanticCtx?.chromeMemory, live, semanticCtx?.ramPeakGb || 0);
   if (!live?.connected) {
     return `
+      ${ramCardHtml}
       <div class="card bg-base-100 border border-base-300 shadow-sm">
         <div class="card-body p-4 text-center items-center gap-2">
           <img src="assets/logo.png" alt="Chrome-Band" class="w-12 h-12 rounded-xl opacity-90" />
@@ -135,7 +244,7 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
   }
 
   if (tabs.length === 0) {
-    return `<div class="text-center py-8 text-xs opacity-60">No matching open tabs in Chrome.</div>`;
+    return `${ramCardHtml}<div class="text-center py-8 text-xs opacity-60">No matching open tabs in Chrome.</div>`;
   }
 
   // Group live tabs by Chrome Window
@@ -146,7 +255,7 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
   }
 
   let winIdx = 0;
-  return Array.from(byWin.entries())
+  return ramCardHtml + Array.from(byWin.entries())
     .map(([winId, winTabs]) => {
       winIdx++;
       const rows = winTabs

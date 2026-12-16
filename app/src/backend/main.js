@@ -7,6 +7,7 @@ import { ExtensionBridge } from './bridge.js';
 import { FaviconCache } from './favicons.js';
 import { SoundLibrary } from './sounds.js';
 import { DesktopBandController } from './docking.js';
+import { ChromeMemoryMonitor } from './chrome-memory.js';
 import { UrlScanner, extractReadableText, looksLikeRawHtml } from './scanner.js';
 import { isStorableUrl, classifyLaunchUrl } from './url.js';
 
@@ -15,6 +16,7 @@ const PROTECTED_CHROME_ROOT_IDS = new Set(['0', '1', '2', '3']);
 let db = null;
 let bridge = null;
 let docking = null;
+let chromeMemory = null;
 let scanner = null;
 let soundLibrary = null;
 let appRef = null;
@@ -232,6 +234,7 @@ async function ensureInitialized(app) {
     if (appRef) {
       docking = new DesktopBandController({ db, app: appRef });
     }
+    chromeMemory = new ChromeMemoryMonitor();
 
     // Configure System Tray + Hide-on-Close so Chrome bridge stays alive in tray.
     if (appRef) {
@@ -348,6 +351,7 @@ async function getFullState() {
     scannerMetrics,
     storageStats: db.getStorageStats(),
     bookmarkQuarantine: parseJsonObjectSetting(settings.bookmark_quarantine_json),
+    chromeMemory: chromeMemory ? chromeMemory.sample() : null,
     live,
     inboxItems,
     bookmarkItems,
@@ -358,6 +362,10 @@ async function getFullState() {
     scannerEntries,
     pendingSyncCount: syncCounts.pending,
     failedSyncCount: syncCounts.failed,
+    reviewSyncCount: syncCounts.review,
+    uncertainSyncCount: syncCounts.uncertain,
+    unresolvedSyncCount: syncCounts.unresolved,
+    syncQueueItems: db.listSyncOps({ includeFailed: true }),
   };
 }
 
@@ -380,6 +388,10 @@ async function getScopedState(scopes = ['all']) {
     const syncCounts = db.countSyncOps();
     patch.pendingSyncCount = syncCounts.pending;
     patch.failedSyncCount = syncCounts.failed;
+    patch.reviewSyncCount = syncCounts.review;
+    patch.uncertainSyncCount = syncCounts.uncertain;
+    patch.unresolvedSyncCount = syncCounts.unresolved;
+    patch.syncQueueItems = db.listSyncOps({ includeFailed: true });
     patch.bookmarkQuarantine = parseJsonObjectSetting(db.getSetting('bookmark_quarantine_json', ''));
   }
   if (scopeSet.has('sessions')) {
@@ -512,6 +524,64 @@ export const api = {
   async discardLiveTab({ tabId }, app) {
     await ensureInitialized(app);
     return bridge.callExtension('tabs.discard', { tabIds: [tabId] });
+  },
+
+  async getChromeMemory({ force = false } = {}, app) {
+    await ensureInitialized(app);
+    return chromeMemory ? chromeMemory.sample({ force: !!force }) : { available: false };
+  },
+
+  async freezeInactiveLiveTabs({ operationId = null } = {}, app) {
+    await ensureInitialized(app);
+    const live = bridge.getLiveState();
+    if (!live?.connected) throw new Error('Chrome extension is not connected');
+    const opId = String(operationId || `disc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+    const candidates = (live.tabs || [])
+      .filter((t) => !t.active && !t.pinned && !t.audible && !t.discarded)
+      .map((t) => ({
+        id: t.id,
+        url: t.url || '',
+        skipPinned: true,
+        skipActive: true,
+        skipAudible: true,
+      }));
+    if (candidates.length === 0) {
+      return {
+        operationId: opId,
+        requestedCount: 0,
+        frozenCount: 0,
+        discarded: [],
+        skippedTabs: [],
+        failedTabIds: [],
+        chromeMemory: chromeMemory ? chromeMemory.sample({ force: true }) : null,
+      };
+    }
+
+    // M02 (Review v3): Send verified expectedTabs in bounded batches so Chrome re-checks eligibility live before every discard!
+    const BATCH_SIZE = 25;
+    const discarded = [];
+    const skippedTabs = [];
+    const failedTabIds = [];
+    for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
+      const batch = candidates.slice(i, i + BATCH_SIZE);
+      const res = await bridge.callExtension(
+        'tabs.discard',
+        { operationId: opId, expectedTabs: batch },
+        15000
+      );
+      if (Array.isArray(res?.discarded)) discarded.push(...res.discarded);
+      if (Array.isArray(res?.skippedTabs)) skippedTabs.push(...res.skippedTabs);
+      if (Array.isArray(res?.failedTabIds)) failedTabIds.push(...res.failedTabIds);
+    }
+    return {
+      operationId: opId,
+      requestedCount: candidates.length,
+      frozenCount: discarded.length,
+      discarded,
+      skippedTabs,
+      failedTabIds,
+      chromeMemory: chromeMemory ? chromeMemory.sample({ force: true }) : null,
+    };
   },
 
   async stashLiveTab({ tabId, closeAfter = true, note = '', folderId = null }, app) {
@@ -847,22 +917,42 @@ export const api = {
 
   async listSyncQueue(_params, app) {
     await ensureInitialized(app);
-    return db.listSyncOps({ includeFailed: true });
+    const counts = db.countSyncOps();
+    const ops = db.listSyncOps({ includeFailed: true });
+    return { counts, ops };
   },
 
   async retryFailedSyncOps(_params, app) {
     await ensureInitialized(app);
+    const before = db.countSyncOps();
     db.retryFailedSyncOps();
-    const res = await bridge.syncBookmarksFull().catch(() => null);
-    app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
-    return res || { ok: true };
+    try {
+      const res = await bridge.syncBookmarksFull();
+      const after = db.countSyncOps();
+      app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+      return {
+        ok: true,
+        retriedCount: before.failed,
+        flushed: res?.flush?.flushed || 0,
+        failed: res?.flush?.failed || 0,
+        counts: after,
+      };
+    } catch (err) {
+      app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+      return {
+        ok: false,
+        retriedCount: before.failed,
+        error: String(err?.message || err),
+        counts: db.countSyncOps(),
+      };
+    }
   },
 
-  async dismissSyncOp({ id }, app) {
+  async dismissSyncOp({ id, reason = 'Dismissed by user in Settings' }, app) {
     await ensureInitialized(app);
-    db.deleteSyncOp(Number(id));
+    const res = db.dismissSyncOp(Number(id), { reason });
     app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
-    return { dismissed: true };
+    return { ...res, counts: db.countSyncOps() };
   },
 
   async updatePrivacySettings({ offlineNoBackgroundNetwork, thirdPartyFaviconLookup, backgroundHealthAudit }, app) {

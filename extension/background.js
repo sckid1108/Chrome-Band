@@ -80,34 +80,46 @@ async function readResponseTextBounded(res, maxBytes = 2 * 1024 * 1024) {
   return text;
 }
 
-async function loadAllRestoreOpStates() {
-  try {
-    const store = chrome.storage?.session || chrome.storage?.local;
-    if (!store) return {};
-    const data = await store.get({ [RESTORE_STORAGE_KEY]: {} });
-    const raw = data?.[RESTORE_STORAGE_KEY];
-    return raw && typeof raw === 'object' ? { ...raw } : {};
-  } catch {
-    return {};
+const RESTORE_KEY_PREFIX = 'cb_restore_op_';
+
+function restoreStorageKey(opId) {
+  return `${RESTORE_KEY_PREFIX}${String(opId)}`;
+}
+
+function computeTabsDigest(tabs = []) {
+  const str = (tabs || []).map((t, i) => `${i}|${t?.window_key || t?.windowKey || 'win_0'}|${String(t?.url || '')}`).join('\n');
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
   }
+  return h.toString(16).padStart(8, '0');
 }
 
 async function loadRestoreOpState(opId) {
   if (restoreOperations.has(opId)) return restoreOperations.get(opId);
-  const all = await loadAllRestoreOpStates();
-  const saved = all[opId];
-  if (!saved || typeof saved !== 'object') return null;
-  const hydrated = {
-    completedIndices: new Set(Array.isArray(saved.completedIndices) ? saved.completedIndices : []),
-    windowIdByKey: new Map(Object.entries(saved.windowIdByKey || {})),
-    tabIdsByIndex: new Map(
-      Object.entries(saved.tabIdsByIndex || {}).map(([k, v]) => [Number(k), Number(v)])
-    ),
-    groupIdsByKey: new Map(Object.entries(saved.groupIdsByKey || {})),
-    createdAt: Number(saved.createdAt || Date.now()),
-  };
-  restoreOperations.set(opId, hydrated);
-  return hydrated;
+  try {
+    const store = chrome.storage?.session || chrome.storage?.local;
+    if (!store) return null;
+    const key = restoreStorageKey(opId);
+    const data = await store.get({ [key]: null });
+    const saved = data?.[key];
+    if (!saved || typeof saved !== 'object') return null;
+    const hydrated = {
+      completedIndices: new Set(Array.isArray(saved.completedIndices) ? saved.completedIndices : []),
+      windowIdByKey: new Map(Object.entries(saved.windowIdByKey || {})),
+      tabIdsByIndex: new Map(
+        Object.entries(saved.tabIdsByIndex || {}).map(([k, v]) => [Number(k), Number(v)])
+      ),
+      groupIdsByKey: new Map(Object.entries(saved.groupIdsByKey || {})),
+      tabDigest: String(saved.tabDigest || ''),
+      createdAt: Number(saved.createdAt || Date.now()),
+    };
+    restoreOperations.set(opId, hydrated);
+    return hydrated;
+  } catch {
+    return null;
+  }
 }
 
 async function persistRestoreOpState(opId, opState) {
@@ -118,24 +130,83 @@ async function persistRestoreOpState(opId, opState) {
   }
   try {
     const store = chrome.storage?.session || chrome.storage?.local;
-    if (!store) return;
-    const all = await loadAllRestoreOpStates();
-    all[opId] = {
-      completedIndices: Array.from(opState.completedIndices),
-      windowIdByKey: Object.fromEntries(opState.windowIdByKey.entries()),
-      tabIdsByIndex: Object.fromEntries(opState.tabIdsByIndex.entries()),
-      groupIdsByKey: Object.fromEntries(opState.groupIdsByKey.entries()),
-      createdAt: opState.createdAt || Date.now(),
-    };
-    const entries = Object.entries(all).sort((a, b) => Number(a[1]?.createdAt || 0) - Number(b[1]?.createdAt || 0));
-    while (entries.length > 20) {
-      const [dropKey] = entries.shift();
-      delete all[dropKey];
-    }
-    await store.set({ [RESTORE_STORAGE_KEY]: all });
+    if (!store) return false;
+    // M04 (Review v3): Isolated per-operation storage key eliminates cross-session read-modify-write overwrites!
+    const key = restoreStorageKey(opId);
+    await store.set({
+      [key]: {
+        completedIndices: Array.from(opState.completedIndices),
+        windowIdByKey: Object.fromEntries(opState.windowIdByKey.entries()),
+        tabIdsByIndex: Object.fromEntries(opState.tabIdsByIndex.entries()),
+        groupIdsByKey: Object.fromEntries(opState.groupIdsByKey.entries()),
+        tabDigest: String(opState.tabDigest || ''),
+        createdAt: opState.createdAt || Date.now(),
+      },
+    });
+    return true;
   } catch {
-    // non-fatal if storage quota or session storage unavailable
+    return false;
   }
+}
+
+async function safeDiscardVerifiedTabs(expectedTabs = []) {
+  const discarded = [];
+  const skippedTabs = [];
+  const failedTabIds = [];
+
+  for (const exp of expectedTabs) {
+    const tabId = Number(exp?.id);
+    if (!Number.isFinite(tabId)) continue;
+    let live = null;
+    try {
+      live = await chrome.tabs.get(tabId);
+    } catch {
+      skippedTabs.push({ id: tabId, reason: 'already-closed' });
+      continue;
+    }
+    if (!live) {
+      skippedTabs.push({ id: tabId, reason: 'already-closed' });
+      continue;
+    }
+    if (live.discarded) {
+      skippedTabs.push({ id: tabId, reason: 'already-discarded' });
+      continue;
+    }
+    if (exp.skipPinned !== false && live.pinned) {
+      skippedTabs.push({ id: tabId, reason: 'pinned' });
+      continue;
+    }
+    if (exp.skipActive !== false && live.active) {
+      skippedTabs.push({ id: tabId, reason: 'active' });
+      continue;
+    }
+    if (exp.skipAudible !== false && live.audible) {
+      skippedTabs.push({ id: tabId, reason: 'audible' });
+      continue;
+    }
+    if (exp.url) {
+      const expectedUrl = String(exp.url).trim();
+      const currentUrl = String(live.pendingUrl || live.url || '').trim();
+      if ((live.pendingUrl && String(live.pendingUrl).trim() !== expectedUrl) || currentUrl !== expectedUrl) {
+        skippedTabs.push({ id: tabId, reason: 'navigated' });
+        continue;
+      }
+    }
+    try {
+      const t = await chrome.tabs.discard(tabId);
+      if (t) discarded.push(t.id ?? tabId);
+      else failedTabIds.push(tabId);
+    } catch {
+      failedTabIds.push(tabId);
+    }
+  }
+
+  return {
+    requested: expectedTabs.length,
+    discarded,
+    skippedTabs,
+    failedTabIds,
+  };
 }
 
 function isStorableUrl(rawUrl) {
@@ -843,18 +914,24 @@ async function handleRpcCall({ id, action, payload }) {
         break;
       }
       case 'tabs.discard': {
-        const ids = Array.isArray(payload.tabIds) ? payload.tabIds : [payload.tabId];
-        const discarded = [];
-        for (const tabId of ids) {
-          try {
-            const t = await chrome.tabs.discard(tabId);
-            if (t) discarded.push(t.id);
-          } catch {
-            // Active or non-discardable tab
+        if (Array.isArray(payload.expectedTabs)) {
+          result = await safeDiscardVerifiedTabs(payload.expectedTabs);
+        } else {
+          const ids = Array.isArray(payload.tabIds) ? payload.tabIds : [payload.tabId];
+          const discarded = [];
+          const failedTabIds = [];
+          for (const tabId of ids) {
+            try {
+              const t = await chrome.tabs.discard(tabId);
+              if (t) discarded.push(t.id ?? tabId);
+              else failedTabIds.push(tabId);
+            } catch {
+              failedTabIds.push(tabId);
+            }
           }
+          result = { requested: ids.length, discarded, skippedTabs: [], failedTabIds };
         }
         scheduleTabsSnapshot();
-        result = { discarded };
         break;
       }
       case 'tabs.open': {
@@ -875,17 +952,22 @@ async function handleRpcCall({ id, action, payload }) {
         activeRestoreOpIds.add(opId);
 
         try {
-          // Track durable progress per operationId in chrome.storage.session so retries/SW restarts resume ONLY missing entries (M01/R10)
+          // Track durable progress per isolated operationId key in chrome.storage.session (M04/M01/R10)
+          const tabDigest = computeTabsDigest(tabs);
           let opState = await loadRestoreOpState(opId);
+          let resumePersisted = true;
           if (!opState) {
             opState = {
               completedIndices: new Set(),
               windowIdByKey: new Map(),
               tabIdsByIndex: new Map(),
               groupIdsByKey: new Map(),
+              tabDigest,
               createdAt: Date.now(),
             };
-            await persistRestoreOpState(opId, opState);
+            resumePersisted = await persistRestoreOpState(opId, opState);
+          } else if (opState.tabDigest && opState.tabDigest !== tabDigest) {
+            throw new Error(`Restore operationId "${opId}" was reused with a different session tab list`);
           }
 
           // Group indexed tabs by window_key
@@ -943,7 +1025,8 @@ async function handleRpcCall({ id, action, payload }) {
                 if (tabObj) {
                   opState.completedIndices.add(entry.globalIdx);
                   opState.tabIdsByIndex.set(entry.globalIdx, tabObj.id);
-                  await persistRestoreOpState(opId, opState);
+                  const savedOk = await persistRestoreOpState(opId, opState);
+                  if (!savedOk) resumePersisted = false;
                   createdTabs.push({ tab: tabObj, meta: item });
                   opened++;
                 } else {
@@ -996,7 +1079,8 @@ async function handleRpcCall({ id, action, payload }) {
                   // ignore grouping failure on pinned/closed tabs
                 }
               }
-              await persistRestoreOpState(opId, opState);
+              const savedOk = await persistRestoreOpState(opId, opState);
+              if (!savedOk) resumePersisted = false;
             }
           }
           result = {
@@ -1007,6 +1091,7 @@ async function handleRpcCall({ id, action, payload }) {
             skipped,
             failed,
             failures,
+            resumePersisted,
           };
         } finally {
           activeRestoreOpIds.delete(opId);
@@ -1015,6 +1100,10 @@ async function handleRpcCall({ id, action, payload }) {
       }
       case 'bookmarks.getTree': {
         result = await chrome.bookmarks.getTree();
+        break;
+      }
+      case 'bookmarks.getSubTree': {
+        result = await chrome.bookmarks.getSubTree(String(payload.id));
         break;
       }
       case 'bookmarks.create': {

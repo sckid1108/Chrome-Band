@@ -3,6 +3,8 @@
 
 import { Database } from 'tjs:sqlite';
 import { canonicalizeUrl, extractDomain, isStorableUrl } from './url.js';
+import { validateAndIndexChromeBookmarkTree } from './bookmark-tree.js';
+export { validateAndIndexChromeBookmarkTree };
 
 const MAX_AUTO_RECOVERY_SESSIONS = 15;
 const MAX_OPERATION_RECEIPTS = 200;
@@ -268,6 +270,18 @@ export class ChromeBandDB {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS sync_resolution_log (
+        id TEXT PRIMARY KEY,
+        sync_op_id INTEGER,
+        owner_profile_id TEXT NOT NULL DEFAULT '',
+        op TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        prior_status TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_items_space ON items(space);
       CREATE INDEX IF NOT EXISTS idx_items_canonical ON items(canonical_url);
       CREATE INDEX IF NOT EXISTS idx_items_folder ON items(folder_id);
@@ -371,13 +385,23 @@ export class ChromeBandDB {
 
   _quarantineLegacyAndInterruptedSyncOps() {
     const now = Date.now();
-    // Legacy schema creates lack a local_id -> move to explicit review state instead of replaying blindly (M07)
+    // M07: Legacy schema creates lacking local_id -> move to explicit review state instead of replaying blindly
     this._run(
       `UPDATE sync_queue
        SET status = 'review',
            last_error = COALESCE(NULLIF(last_error, ''), 'Legacy unbound create requires manual review'),
            updated_at = ?
        WHERE op = 'bookmarks.create' AND COALESCE(local_id, '') = '' AND status = 'pending'`,
+      now
+    );
+    // C02 (Review v3): Ownerless remote-ID mutations (remove, removeTree, update, move) have no proven profile ownership!
+    // Quarantine them to 'review' so first pairing can NEVER replay legacy destructive work onto another profile.
+    this._run(
+      `UPDATE sync_queue
+       SET status = 'review',
+           last_error = COALESCE(NULLIF(last_error, ''), 'Legacy remote operation has no verified profile owner — manual review required'),
+           updated_at = ?
+       WHERE COALESCE(owner_profile_id, '') = '' AND op != 'bookmarks.create' AND status IN ('pending', 'uncertain')`,
       now
     );
     // Recover any interrupted in-flight creates as uncertain (never blindly re-run without reconciling)
@@ -1090,35 +1114,62 @@ export class ChromeBandDB {
     return this.getItem(id);
   }
 
-  // ── Profile Mirror Archiving (C01) ─────────────────────────────────────────
+  // ── Profile Mirror Archiving (C01 + C02 + H02) ─────────────────────────────
 
-  adoptUnownedProfileRecords(profileId) {
+  // C02 (Review v3): Record initial profile + adopt ONLY strictly local never-paired creations in ONE transaction.
+  // Any legacy ownerless remote-ID mutations (remove/removeTree/update/move) are quarantined to 'review', NEVER adopted!
+  pairInitialProfileAtomic(profileId) {
     const pid = String(profileId || '').trim();
-    if (!pid) return;
-    this._tx(() => {
-      this._run("UPDATE sync_queue SET owner_profile_id = ? WHERE owner_profile_id = ''", pid);
+    if (!pid) throw new Error('Profile ID is required');
+    const now = Date.now();
+    return this._tx(() => {
+      this._quarantineLegacyAndInterruptedSyncOps();
+      this.setSetting('paired_profile_id', pid);
+      // Adopt ONLY local-only pending/uncertain creates bound to a real local_id
+      this._run(
+        `UPDATE sync_queue
+         SET owner_profile_id = ?, updated_at = ?
+         WHERE COALESCE(owner_profile_id, '') = ''
+           AND op = 'bookmarks.create'
+           AND COALESCE(local_id, '') != ''
+           AND status IN ('pending', 'uncertain')`,
+        pid,
+        now
+      );
       this._run("UPDATE items SET owner_profile_id = ? WHERE space = 'bookmark' AND owner_profile_id = ''", pid);
       this._run("UPDATE folders SET owner_profile_id = ? WHERE space = 'bookmark' AND owner_profile_id = ''", pid);
+      return { pairedProfileId: pid };
     });
   }
 
+  adoptUnownedProfileRecords(profileId) {
+    return this.pairInitialProfileAtomic(profileId);
+  }
+
+  // H02 (Review v3): Archive ALL irreplaceable child tables (folders, items, tags, watch_configs, snapshots, watch_baselines)
   archiveProfileMirror(profileId) {
     const owner = String(profileId || '').trim();
-    if (!owner) return { archivedItems: 0, archivedFolders: 0 };
+    if (!owner) return { archivedItems: 0, archivedFolders: 0, archivedSnapshots: 0, archivedBaselines: 0 };
     return this._tx(() => {
       const folders = this._all("SELECT * FROM folders WHERE space = 'bookmark' AND (owner_profile_id = ? OR owner_profile_id = '')", owner);
       const items = this._attachTags(
         this._all("SELECT * FROM items WHERE space = 'bookmark' AND (owner_profile_id = ? OR owner_profile_id = '')", owner)
       );
       const watches = [];
+      const snapshots = [];
+      const baselines = [];
       for (const it of items) {
         const wc = this.getWatchConfig(it.id);
         if (wc) watches.push(wc);
+        const itemSnaps = this._all('SELECT * FROM snapshots WHERE item_id = ? ORDER BY created_at ASC', it.id);
+        for (const s of itemSnaps) snapshots.push(s);
+        const bl = this._one('SELECT * FROM watch_baselines WHERE item_id = ?', it.id);
+        if (bl) baselines.push(bl);
       }
       this._run(
         'INSERT OR REPLACE INTO profile_archives (profile_id, snapshot_json, updated_at) VALUES (?, ?, ?)',
         owner,
-        JSON.stringify({ folders, items, watches }),
+        JSON.stringify({ version: 2, folders, items, watches, snapshots, baselines }),
         Date.now()
       );
       for (const it of items) {
@@ -1128,27 +1179,43 @@ export class ChromeBandDB {
         this._run('DELETE FROM folders WHERE id = ?', f.id);
       }
       this.setSetting('bookmark_quarantine_json', '');
-      return { archivedItems: items.length, archivedFolders: folders.length };
+      return {
+        archivedItems: items.length,
+        archivedFolders: folders.length,
+        archivedSnapshots: snapshots.length,
+        archivedBaselines: baselines.length,
+      };
     });
   }
 
   restoreProfileMirror(profileId) {
     const owner = String(profileId || '').trim();
-    if (!owner) return { restoredItems: 0, restoredFolders: 0 };
+    if (!owner) return { restoredItems: 0, restoredFolders: 0, restoredSnapshots: 0, restoredBaselines: 0 };
     const row = this._one('SELECT snapshot_json FROM profile_archives WHERE profile_id = ?', owner);
-    if (!row) return { restoredItems: 0, restoredFolders: 0 };
+    if (!row) return { restoredItems: 0, restoredFolders: 0, restoredSnapshots: 0, restoredBaselines: 0 };
     let data;
     try {
       data = JSON.parse(row.snapshot_json);
-    } catch {
-      return { restoredItems: 0, restoredFolders: 0 };
+    } catch (err) {
+      throw new Error(`Corrupt profile archive for "${owner}": ${err?.message || err}`);
     }
     return this._tx(() => {
-      let restoredFolders = 0;
-      let restoredItems = 0;
-      for (const f of data.folders || []) {
+      const expectedFolders = Array.isArray(data.folders) ? data.folders : [];
+      const expectedItems = Array.isArray(data.items) ? data.items : [];
+      const expectedWatches = Array.isArray(data.watches) ? data.watches : [];
+      const expectedSnapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+      const expectedBaselines = Array.isArray(data.baselines) ? data.baselines : [];
+
+      // Restore folders in topological parent-first order to preserve FK integrity
+      const folderById = new Map(expectedFolders.map((f) => [f.id, f]));
+      const insertedFolderIds = new Set();
+      const insertFolderRecursive = (f) => {
+        if (!f || insertedFolderIds.has(f.id)) return;
+        if (f.parent_id && folderById.has(f.parent_id) && !insertedFolderIds.has(f.parent_id)) {
+          insertFolderRecursive(folderById.get(f.parent_id));
+        }
         this._run(
-          `INSERT OR IGNORE INTO folders (id, space, chrome_bookmark_id, owner_profile_id, parent_id, name, sort_order, created_at, updated_at)
+          `INSERT INTO folders (id, space, chrome_bookmark_id, owner_profile_id, parent_id, name, sort_order, created_at, updated_at)
            VALUES (?, 'bookmark', ?, ?, ?, ?, ?, ?, ?)`,
           f.id,
           f.chrome_bookmark_id || null,
@@ -1159,15 +1226,18 @@ export class ChromeBandDB {
           f.created_at || Date.now(),
           f.updated_at || Date.now()
         );
-        restoredFolders++;
-      }
-      for (const it of data.items || []) {
+        insertedFolderIds.add(f.id);
+      };
+      for (const f of expectedFolders) insertFolderRecursive(f);
+
+      for (const it of expectedItems) {
         this._run(
-          `INSERT OR IGNORE INTO items (
+          `INSERT INTO items (
              id, space, chrome_bookmark_id, owner_profile_id, url, canonical_url, title, domain,
-             fav_icon_url, folder_id, note, highlight_text, summary, snooze_until,
-             watch_status, sort_order, url_revision, created_at, updated_at
-           ) VALUES (?, 'bookmark', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             fav_icon_url, folder_id, note, highlight_text, summary, snooze_until, snooze_auto_open,
+             watch_status, last_health_check, health_status, health_http_status, health_detail,
+             sort_order, url_revision, created_at, updated_at
+           ) VALUES (?, 'bookmark', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           it.id,
           it.chrome_bookmark_id || null,
           owner,
@@ -1180,8 +1250,13 @@ export class ChromeBandDB {
           it.note || '',
           it.highlight_text || '',
           it.summary || '',
-          it.snooze_until || null,
+          it.snooze_until ?? null,
+          it.snooze_auto_open ?? 0,
           it.watch_status || 'idle',
+          it.last_health_check ?? null,
+          it.health_status || 'unknown',
+          it.health_http_status ?? null,
+          it.health_detail || '',
           it.sort_order || 0,
           it.url_revision || 1,
           it.created_at || Date.now(),
@@ -1193,15 +1268,17 @@ export class ChromeBandDB {
             this._run('INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)', it.id, tag.id);
           }
         }
-        restoredItems++;
       }
-      for (const wc of data.watches || []) {
+
+      for (const wc of expectedWatches) {
         this._run(
-          `INSERT OR IGNORE INTO watch_configs (
+          `INSERT INTO watch_configs (
              item_id, enabled, interval_min, fetch_mode, feed_url, feed_manual, css_selector,
              condition_type, condition_value, sound_enabled, sound_name,
-             toast_enabled, auto_open_chrome, cooldown_min
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             toast_enabled, auto_open_chrome, cooldown_min,
+             last_checked_at, last_changed_at, last_auto_opened_at,
+             http_status, health_detail, last_diff_old, last_diff_new
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           wc.item_id,
           wc.enabled ?? 1,
           wc.interval_min ?? 60,
@@ -1215,11 +1292,73 @@ export class ChromeBandDB {
           wc.sound_name || 'chime',
           wc.toast_enabled ?? 1,
           wc.auto_open_chrome ?? 0,
-          wc.cooldown_min ?? 60
+          wc.cooldown_min ?? 60,
+          wc.last_checked_at ?? null,
+          wc.last_changed_at ?? null,
+          wc.last_auto_opened_at ?? null,
+          wc.http_status ?? null,
+          wc.health_detail || '',
+          wc.last_diff_old || '',
+          wc.last_diff_new || ''
         );
       }
+
+      for (const s of expectedSnapshots) {
+        this._run(
+          `INSERT INTO snapshots (id, item_id, url, url_revision, content_hash, extracted_text, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          s.id,
+          s.item_id,
+          s.url || '',
+          s.url_revision || 1,
+          s.content_hash,
+          s.extracted_text,
+          s.created_at || Date.now()
+        );
+      }
+
+      for (const bl of expectedBaselines) {
+        this._run(
+          `INSERT INTO watch_baselines (item_id, config_key, content_hash, extracted_text, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+          bl.item_id,
+          bl.config_key,
+          bl.content_hash,
+          bl.extracted_text,
+          bl.updated_at || Date.now()
+        );
+      }
+
+      // Verify exact counts before removing the archive entry!
+      const verifyItems = Number(this._one("SELECT COUNT(*) AS c FROM items WHERE space = 'bookmark' AND owner_profile_id = ?", owner)?.c || 0);
+      if (verifyItems < expectedItems.length) {
+        throw new Error(`Profile restore verification failed (${verifyItems}/${expectedItems.length} items)`);
+      }
       this._run('DELETE FROM profile_archives WHERE profile_id = ?', owner);
-      return { restoredItems, restoredFolders };
+      return {
+        restoredItems: expectedItems.length,
+        restoredFolders: expectedFolders.length,
+        restoredSnapshots: expectedSnapshots.length,
+        restoredBaselines: expectedBaselines.length,
+      };
+    });
+  }
+
+  // H02 (Review v3): Atomic profile switch — archive old, activate new, restore target in ONE transaction!
+  switchPairedProfileAtomic(prevProfile, nextProfile, { onBeforeActivate = null } = {}) {
+    const prev = String(prevProfile || '').trim();
+    const next = String(nextProfile || '').trim();
+    if (!next) throw new Error('Target profile ID is required');
+    return this._tx(() => {
+      if (prev && prev !== next) {
+        this.archiveProfileMirror(prev);
+      }
+      if (typeof onBeforeActivate === 'function') {
+        onBeforeActivate();
+      }
+      this.setSetting('paired_profile_id', next);
+      const restored = this.restoreProfileMirror(next);
+      return { pairedProfileId: next, restored };
     });
   }
 
@@ -1229,77 +1368,17 @@ export class ChromeBandDB {
     treeNodes,
     { allowLargeRemoval = false, approvalToken = null, ownerProfileId = null, skipRemoteChromeIds = null } = {}
   ) {
-    if (!Array.isArray(treeNodes) || treeNodes.length === 0) {
+    const validated = validateAndIndexChromeBookmarkTree(treeNodes);
+    if (!validated.ok) {
       return {
         ok: false,
         rejected: true,
-        reason: 'Empty bookmark tree rejected to prevent data loss',
+        reason: validated.reason,
         folders: 0,
         bookmarks: 0,
       };
     }
-
-    // H01: Require complete root envelope (`id: '0'` with explicit `children` arrays on every folder node).
-    const rootNode = treeNodes.find((n) => n && typeof n === 'object' && String(n.id) === '0');
-    if (!rootNode || !Array.isArray(rootNode.children) || rootNode.children.length === 0) {
-      return {
-        ok: false,
-        rejected: true,
-        reason: 'Partial or truncated bookmark tree rejected: missing complete root envelope (id "0" with children)',
-        folders: 0,
-        bookmarks: 0,
-      };
-    }
-
-    const seenAllIds = new Set();
-    const incomingFolderIds = new Set();
-    const incomingItemIds = new Set();
-    let hasStandardChildRoot = false;
-
-    const validate = (node, depth = 0) => {
-      if (!node || typeof node !== 'object' || node.id === undefined || node.id === null) {
-        return 'Malformed bookmark node missing id';
-      }
-      const cid = String(node.id);
-      if (!cid) return 'Empty Chrome bookmark id';
-      if (seenAllIds.has(cid)) return `Duplicate Chrome bookmark id in tree: ${cid}`;
-      seenAllIds.add(cid);
-
-      if (node.url !== undefined && node.url !== null && node.url !== '') {
-        if (typeof node.url !== 'string') return `Invalid bookmark URL on id ${cid}`;
-        if (depth < 2) return `Unexpected bookmark item at root depth (${cid})`;
-        incomingItemIds.add(cid);
-      } else {
-        if (!Array.isArray(node.children)) {
-          return `Partial folder fragment rejected: folder "${cid}" is missing explicit children array`;
-        }
-        if (cid !== '0') {
-          incomingFolderIds.add(cid);
-          if (depth === 1 && (cid === '1' || cid === '2')) hasStandardChildRoot = true;
-        }
-        for (const ch of node.children) {
-          const err = validate(ch, depth + 1);
-          if (err) return err;
-        }
-      }
-      return null;
-    };
-
-    for (const root of treeNodes) {
-      const err = validate(root, 0);
-      if (err) {
-        return { ok: false, rejected: true, reason: err, folders: 0, bookmarks: 0 };
-      }
-    }
-    if (!hasStandardChildRoot) {
-      return {
-        ok: false,
-        rejected: true,
-        reason: 'Incomplete bookmark tree rejected: missing standard root folder ("1" or "2") under root "0"',
-        folders: 0,
-        bookmarks: 0,
-      };
-    }
+    const { incomingFolderIds, incomingItemIds } = validated;
 
     const activeOwner =
       ownerProfileId !== null && ownerProfileId !== undefined
@@ -1790,7 +1869,7 @@ export class ChromeBandDB {
     };
   }
 
-  bindChromeIdAndDeleteSyncOp({ syncOpId, entityType, localId, chromeBookmarkId, expectedRevision = null }) {
+  bindChromeIdAndDeleteSyncOp({ syncOpId, entityType, localId, chromeBookmarkId, expectedRevision = null, confirmedCreation = false }) {
     const cid = String(chromeBookmarkId);
     const now = Date.now();
     return this._tx(() => {
@@ -1802,11 +1881,32 @@ export class ChromeBandDB {
           : this.getItem(localId)
         : null;
 
-      // H03: Local row was deleted while bookmarks.create was in flight -> emit compensating remove for returned ID!
+      // C01 (Review v3): NEVER issue compensating deletion from a guessed/reconciled name/URL match!
+      // Only a directly acknowledged Chrome create ID (confirmedCreation === true) may emit a compensating delete.
       if (!entity || opRow?.deleted_locally) {
+        if (!confirmedCreation) {
+          if (syncOpId != null) {
+            this._run(
+              `UPDATE sync_queue
+               SET status = 'review',
+                   in_flight = 0,
+                   last_error = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+              `Local ${entityType || 'bookmark'} was deleted during an unconfirmed create; matched Chrome ID ${cid} requires manual review (auto-delete blocked)`,
+              now,
+              syncOpId
+            );
+          }
+          return { bound: false, compensatedRemove: false, reviewRequired: true, chromeBookmarkId: cid };
+        }
         if (syncOpId != null) this._run('DELETE FROM sync_queue WHERE id = ?', syncOpId);
         const removeOp = entityType === 'folder' ? 'bookmarks.removeTree' : 'bookmarks.remove';
-        this.enqueueSyncOp(removeOp, { id: cid }, { entityType, localId: localId || '', ownerProfileId: owner });
+        this.enqueueSyncOp(
+          removeOp,
+          { id: cid, compensating: true, checkEmptyFolder: entityType === 'folder' },
+          { entityType, localId: localId || '', ownerProfileId: owner }
+        );
         return { bound: false, compensatedRemove: true, chromeBookmarkId: cid };
       }
 
@@ -1909,10 +2009,48 @@ export class ChromeBandDB {
   countSyncOps(ownerProfileId = null) {
     const filter = ownerProfileId !== null && ownerProfileId !== undefined ? ' AND owner_profile_id = ?' : '';
     const args = ownerProfileId !== null && ownerProfileId !== undefined ? [String(ownerProfileId)] : [];
-    const pending = Number(this._one(`SELECT COUNT(*) AS c FROM sync_queue WHERE status = 'pending'${filter}`, ...args)?.c || 0);
+    const pendingOnly = Number(this._one(`SELECT COUNT(*) AS c FROM sync_queue WHERE status = 'pending'${filter}`, ...args)?.c || 0);
     const uncertain = Number(this._one(`SELECT COUNT(*) AS c FROM sync_queue WHERE status = 'uncertain'${filter}`, ...args)?.c || 0);
-    const failed = Number(this._one(`SELECT COUNT(*) AS c FROM sync_queue WHERE status IN ('failed', 'review')${filter}`, ...args)?.c || 0);
-    return { pending: pending + uncertain, uncertain, failed, total: pending + uncertain + failed };
+    const failed = Number(this._one(`SELECT COUNT(*) AS c FROM sync_queue WHERE status = 'failed'${filter}`, ...args)?.c || 0);
+    const review = Number(this._one(`SELECT COUNT(*) AS c FROM sync_queue WHERE status = 'review'${filter}`, ...args)?.c || 0);
+    const unresolved = pendingOnly + uncertain + failed + review;
+    return {
+      pending: pendingOnly + uncertain,
+      pendingOnly,
+      uncertain,
+      failed,
+      review,
+      unresolved,
+      total: unresolved,
+    };
+  }
+
+  dismissSyncOp(id, { reason = 'User dismissed in Settings' } = {}) {
+    return this._tx(() => {
+      const row = this._one('SELECT * FROM sync_queue WHERE id = ?', id);
+      if (!row) throw new Error('Sync operation not found');
+      if (row.in_flight) {
+        throw new Error('Cannot dismiss a sync operation while it is actively in flight');
+      }
+      this._run(
+        `INSERT INTO sync_resolution_log (id, sync_op_id, owner_profile_id, op, payload_json, prior_status, action, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'dismissed', ?, ?)`,
+        newId('sres'),
+        row.id,
+        row.owner_profile_id || '',
+        row.op,
+        row.payload_json || '{}',
+        row.status || '',
+        String(reason || '').slice(0, 300),
+        Date.now()
+      );
+      this._run('DELETE FROM sync_queue WHERE id = ?', id);
+      return { dismissed: true, id: row.id, op: row.op, priorStatus: row.status };
+    });
+  }
+
+  listSyncResolutions(limit = 30) {
+    return this._all('SELECT * FROM sync_resolution_log ORDER BY created_at DESC LIMIT ?', limit);
   }
 
   markSyncOpStatus(id, { status = 'pending', lastError = '', incrementAttempt = true } = {}) {
@@ -2265,6 +2403,22 @@ export class ChromeBandDB {
     this._run('DELETE FROM watch_baselines WHERE item_id = ?', itemId);
   }
 
+  _isWatchCompletionCurrent(itemId, { expectedUrlRevision = null, expectedUrl = null, expectedWatchEnabled = null } = {}) {
+    const item = this._one('SELECT url, url_revision FROM items WHERE id = ?', itemId);
+    if (!item) return false;
+    if (expectedUrlRevision != null && Number(item.url_revision || 1) !== Number(expectedUrlRevision)) {
+      return false;
+    }
+    if (expectedUrl != null && String(item.url || '').trim() !== String(expectedUrl).trim()) {
+      return false;
+    }
+    if (expectedWatchEnabled !== null && expectedWatchEnabled !== undefined) {
+      const wc = this._one('SELECT enabled FROM watch_configs WHERE item_id = ?', itemId);
+      if (expectedWatchEnabled && (!wc || !wc.enabled)) return false;
+    }
+    return true;
+  }
+
   commitWatchScanResult(
     itemId,
     {
@@ -2280,15 +2434,17 @@ export class ChromeBandDB {
       autoOpened = false,
       nextWatchStatus = null,
       expectedUrlRevision = null,
+      expectedUrl = null,
+      expectedWatchEnabled = null,
     }
   ) {
     const now = Date.now();
     return this._tx(() => {
-      if (expectedUrlRevision != null) {
-        const cur = this._one('SELECT url_revision FROM items WHERE id = ?', itemId);
-        if (!cur || Number(cur.url_revision || 1) !== Number(expectedUrlRevision)) {
-          return { committed: false, staleUrlRevision: true };
-        }
+      if (
+        (expectedUrlRevision != null || expectedUrl != null || expectedWatchEnabled !== null) &&
+        !this._isWatchCompletionCurrent(itemId, { expectedUrlRevision, expectedUrl, expectedWatchEnabled })
+      ) {
+        return { committed: false, staleUrlRevision: true };
       }
       if (configKey && contentHash !== undefined && extractedText !== undefined) {
         this._run(
@@ -2356,30 +2512,63 @@ export class ChromeBandDB {
     });
   }
 
-  // Independent Link-Health persistence (never alters watch_configs.last_checked_at or watch_status — R07)
-  recordHealthCheck(itemId, { status = 'ok', httpStatus = null, detail = '', checkedAt = Date.now() } = {}) {
-    this._run(
-      `UPDATE items
-       SET last_health_check = ?,
-           health_status = ?,
-           health_http_status = ?,
-           health_detail = ?
-       WHERE id = ?`,
-      checkedAt,
-      String(status || 'ok'),
-      httpStatus,
-      String(detail || '').slice(0, 240),
-      itemId
-    );
+  // Independent Link-Health persistence (never alters watch_configs.last_checked_at or watch_status — R07 + M01)
+  recordHealthCheck(
+    itemId,
+    { status = 'ok', httpStatus = null, detail = '', checkedAt = Date.now(), expectedUrlRevision = null, expectedUrl = null } = {}
+  ) {
+    return this._tx(() => {
+      if (
+        (expectedUrlRevision != null || expectedUrl != null) &&
+        !this._isWatchCompletionCurrent(itemId, { expectedUrlRevision, expectedUrl })
+      ) {
+        return { committed: false, stale: true };
+      }
+      this._run(
+        `UPDATE items
+         SET last_health_check = ?,
+             health_status = ?,
+             health_http_status = ?,
+             health_detail = ?
+         WHERE id = ?`,
+        checkedAt,
+        String(status || 'ok'),
+        httpStatus,
+        String(detail || '').slice(0, 240),
+        itemId
+      );
+      return { committed: true };
+    });
   }
 
   setItemWatchStatus(itemId, status) {
     this._run('UPDATE items SET watch_status = ?, updated_at = ? WHERE id = ?', status, Date.now(), itemId);
   }
 
-  recordWatchCheck(itemId, { httpStatus = null, healthDetail = '', feedUrl = null, changed = false, diffOld = null, diffNew = null, autoOpened = false } = {}) {
+  recordWatchCheck(
+    itemId,
+    {
+      httpStatus = null,
+      healthDetail = '',
+      feedUrl = null,
+      changed = false,
+      diffOld = null,
+      diffNew = null,
+      autoOpened = false,
+      nextWatchStatus = null,
+      expectedUrlRevision = null,
+      expectedUrl = null,
+      expectedWatchEnabled = null,
+    } = {}
+  ) {
     const now = Date.now();
-    this._tx(() => {
+    return this._tx(() => {
+      if (
+        (expectedUrlRevision != null || expectedUrl != null || expectedWatchEnabled !== null) &&
+        !this._isWatchCompletionCurrent(itemId, { expectedUrlRevision, expectedUrl, expectedWatchEnabled })
+      ) {
+        return { committed: false, stale: true };
+      }
       const existing = this.getWatchConfig(itemId);
       if (!existing) {
         // Health-only check on an unwatched item that errored — store health record disabled so it surfaces in Broken
@@ -2422,6 +2611,10 @@ export class ChromeBandDB {
           itemId
         );
       }
+      if (nextWatchStatus) {
+        this._run('UPDATE items SET watch_status = ?, updated_at = ? WHERE id = ?', nextWatchStatus, now, itemId);
+      }
+      return { committed: true };
     });
   }
 

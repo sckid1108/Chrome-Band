@@ -469,10 +469,14 @@ export class UrlScanner {
     const entry = this.db.getWatchEntry(itemId);
     if (!entry) throw new Error('Item not found');
     const startUrlRev = Number(entry.url_revision || 1);
-
     const url = entry.url;
+    const completionGuard = {
+      expectedUrlRevision: startUrlRev,
+      expectedUrl: url,
+      expectedWatchEnabled: entry.enabled ? true : null,
+    };
     if (!/^https?:\/\//i.test(url)) {
-      this.db.recordWatchCheck(itemId, { httpStatus: 0, healthDetail: 'Non-HTTP URL skipped' });
+      this.db.recordWatchCheck(itemId, { httpStatus: 0, healthDetail: 'Non-HTTP URL skipped', ...completionGuard });
       return { itemId, skipped: true };
     }
 
@@ -502,9 +506,11 @@ export class UrlScanner {
             sourceType = hasSelector ? `selector-${extRes.via || 'chrome'}` : `chrome-${extRes.via || 'fetch'}`;
             healthDetail = extRes.via === 'open-tab' ? '200 OK (Chrome Tab)' : '200 OK (Chrome Session)';
           } else if (hasSelector && extRes?.selectorMatched === false && extRes?.via === 'open-tab') {
-            // H07: Selector explicitly failed to match in live DOM — do NOT fall back to full page text!
+            // H07 + M01: Selector explicitly failed to match in live DOM — do NOT fall back to full page text,
+            // and guard write against stale URL/watch revision!
             const msg = `Selector not found: ${entry.css_selector}`;
-            this.db.recordWatchCheck(itemId, { httpStatus: extRes.status || 200, healthDetail: msg });
+            const wRes = this.db.recordWatchCheck(itemId, { httpStatus: extRes.status || 200, healthDetail: msg, ...completionGuard });
+            if (!wRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
             this.onDataChange('scanner');
             return { itemId, error: msg, selectorMissing: true };
           }
@@ -533,8 +539,13 @@ export class UrlScanner {
           httpStatus = res.status;
           if (!res.ok) {
             healthDetail = `HTTP ${res.status} ${res.statusText || 'Error'}`.trim();
-            this.db.recordWatchCheck(itemId, { httpStatus, healthDetail });
-            this.db.setItemWatchStatus(itemId, 'error');
+            const wRes = this.db.recordWatchCheck(itemId, {
+              httpStatus,
+              healthDetail,
+              nextWatchStatus: 'error',
+              ...completionGuard,
+            });
+            if (!wRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
             this.onDataChange('scanner');
             return { itemId, error: healthDetail, httpStatus };
           }
@@ -551,7 +562,8 @@ export class UrlScanner {
             const selText = extractBySimpleSelector(rawText, entry.css_selector);
             if (!selText) {
               const msg = `Selector did not match: ${entry.css_selector}`;
-              this.db.recordWatchCheck(itemId, { httpStatus, healthDetail: msg });
+              const wRes = this.db.recordWatchCheck(itemId, { httpStatus, healthDetail: msg, ...completionGuard });
+              if (!wRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
               this.onDataChange('scanner');
               return { itemId, error: msg, selectorMissing: true };
             }
@@ -589,8 +601,16 @@ export class UrlScanner {
       }
     } catch (err) {
       const msg = err?.name === 'AbortError' ? 'Request timed out' : String(err?.message || err);
-      this.db.recordWatchCheck(itemId, { httpStatus: 0, healthDetail: msg });
-      this.db.setItemWatchStatus(itemId, 'error');
+      // M01 (Review v3): Conditional transactional completion on failure — NEVER mark a replacement URL or disabled/deleted watch broken!
+      const wRes = this.db.recordWatchCheck(itemId, {
+        httpStatus: 0,
+        healthDetail: msg,
+        nextWatchStatus: 'error',
+        ...completionGuard,
+      });
+      if (!wRes?.committed) {
+        return { itemId, skipped: true, staleUrlRevision: true };
+      }
       this.onDataChange('scanner');
       return { itemId, error: msg };
     }
@@ -624,7 +644,7 @@ export class UrlScanner {
         feedUrl: discoveredFeed,
         changed: false,
         nextWatchStatus: entry.enabled ? 'watching' : null,
-        expectedUrlRevision: startUrlRev,
+        ...completionGuard,
       });
       if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
       this.onDataChange('scanner');
@@ -641,7 +661,7 @@ export class UrlScanner {
         feedUrl: discoveredFeed,
         changed: false,
         nextWatchStatus: entry.watch_status === 'error' && entry.enabled ? 'watching' : null,
-        expectedUrlRevision: startUrlRev,
+        ...completionGuard,
       });
       if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
       this.onDataChange('scanner');
@@ -660,7 +680,7 @@ export class UrlScanner {
         healthDetail,
         feedUrl: discoveredFeed,
         changed: false,
-        expectedUrlRevision: startUrlRev,
+        ...completionGuard,
       });
       if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
       this.onDataChange('scanner');
@@ -688,7 +708,7 @@ export class UrlScanner {
       diffNew: diff.diffNew,
       autoOpened: false,
       nextWatchStatus: 'updated',
-      expectedUrlRevision: startUrlRev,
+      ...completionGuard,
     });
     if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
 
@@ -704,7 +724,7 @@ export class UrlScanner {
           autoOpened = true;
         }
         if (autoOpened) {
-          this.db.recordWatchCheck(itemId, { autoOpened: true, healthDetail });
+          this.db.recordWatchCheck(itemId, { autoOpened: true, healthDetail, ...completionGuard });
         }
       } catch {
         // non-fatal
@@ -914,31 +934,34 @@ export class UrlScanner {
         }
         checked++;
         if (res.status >= 400) {
-          broken++;
-          this.db.recordHealthCheck(item.id, {
+          const hRes = this.db.recordHealthCheck(item.id, {
             status: 'error',
             httpStatus: res.status,
             detail: `HTTP ${res.status} ${res.statusText || 'Error'}`.trim(),
             checkedAt,
+            expectedUrl: item.url,
           });
+          if (hRes?.committed) broken++;
         } else {
           this.db.recordHealthCheck(item.id, {
             status: 'ok',
             httpStatus: res.status,
             detail: `${res.status} OK`,
             checkedAt,
+            expectedUrl: item.url,
           });
         }
       } catch (err) {
         checked++;
-        broken++;
         const msg = err?.name === 'AbortError' ? 'Timed out' : 'Unreachable';
-        this.db.recordHealthCheck(item.id, {
+        const hRes = this.db.recordHealthCheck(item.id, {
           status: 'error',
           httpStatus: 0,
           detail: msg,
           checkedAt,
+          expectedUrl: item.url,
         });
+        if (hRes?.committed) broken++;
       }
     }
 

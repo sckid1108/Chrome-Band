@@ -18,7 +18,8 @@ const dbSrc = fs
   .readFileSync(path.join(backendDir, 'db.js'), 'utf8')
   .replace("import { Database } from 'tjs:sqlite';", "import { DatabaseSync as Database } from 'node:sqlite';")
   .replaceAll('stmt.finalize();', '')
-  .replace('./url.js', new URL('file:///' + path.join(backendDir, 'url.js').replaceAll('\\', '/')).href);
+  .replace('./url.js', new URL('file:///' + path.join(backendDir, 'url.js').replaceAll('\\', '/')).href)
+  .replace('./bookmark-tree.js', new URL('file:///' + path.join(backendDir, 'bookmark-tree.js').replaceAll('\\', '/')).href);
 
 const { ChromeBandDB } = await import('data:text/javascript;base64,' + Buffer.from(dbSrc).toString('base64'));
 const { ExtensionBridge } = await import('file:///' + path.join(backendDir, 'bridge.js').replaceAll('\\', '/'));
@@ -30,7 +31,7 @@ const { canonicalizeUrl, isStorableUrl, classifyLaunchUrl, isPrivateHostname } =
   'file:///' + path.join(backendDir, 'url.js').replaceAll('\\', '/')
 );
 const { SemanticEngine } = await import('file:///' + path.join(frontendDir, 'semantic.js').replaceAll('\\', '/'));
-const { isScannerEntryBroken, renderScannerView } = await import(
+const { isScannerEntryBroken, renderScannerView, formatMemoryGb, classifyChromeRamLevel, renderChromeRamCard } = await import(
   'file:///' + path.join(frontendDir, 'ui.js').replaceAll('\\', '/')
 );
 
@@ -1394,6 +1395,575 @@ await test('H06, H07 & M01: real extension background.js enforces keeper/pending
     assert.equal(windowsSet.size, 1, 'Resumed tab must join existing restored window');
     const lastGroupCall = w2.groupedCalls[w2.groupedCalls.length - 1];
     assert.equal(lastGroupCall.tabIds.length, 2, 'Chrome Tab Group must include BOTH prior and resumed tabs');
+  }
+});
+
+// ── Live Tab Chrome RAM Telemetry Card (Option A + RAM Chip SVG + GiB) ───────
+await test('Live Chrome RAM card formats x.xx GiB, classifies color thresholds, renders RAM chip SVG, and tracks delta vs peak & discardable count', async () => {
+  assert.equal(formatMemoryGb(4.824), '4.82 GiB');
+  assert.equal(formatMemoryGb(0), '0.00 GiB');
+  assert.equal(formatMemoryGb(-1), '0.00 GiB');
+
+  assert.equal(classifyChromeRamLevel(1.64), 'ok');
+  assert.equal(classifyChromeRamLevel(3.0), 'med');
+  assert.equal(classifyChromeRamLevel(5.99), 'med');
+  assert.equal(classifyChromeRamLevel(6.0), 'high');
+
+  const html = renderChromeRamCard(
+    {
+      available: true,
+      status: 'ok',
+      matchedCount: 38,
+      sampledCount: 38,
+      failedCount: 0,
+      processCount: 38,
+      privateGiB: 4.82,
+      workingSetGiB: 5.91,
+      totalSystemGiB: 32,
+      workingSetPercentOfSystem: 18.47,
+    },
+    {
+      connected: true,
+      tabs: [
+        { id: 1, active: true, pinned: false, audible: false, discarded: false },
+        { id: 2, active: false, pinned: false, audible: false, discarded: false },
+        { id: 3, active: false, pinned: true, audible: false, discarded: false },
+        { id: 4, active: false, pinned: false, audible: false, discarded: true },
+      ],
+    },
+    5.45
+  );
+  assert.match(html, /id="liveChromeRamCard"/);
+  assert.match(html, /4\.82 GiB/);
+  assert.match(html, /-0\.63 GiB vs peak/);
+  assert.match(html, /38 procs/);
+  assert.match(html, /1 discarded · 3 active/);
+  assert.match(html, /data-action="freeze-inactive-tabs"/);
+  assert.match(html, /Discard \(1\)/);
+  assert.match(html, /<svg[\s\S]*viewBox="0 0 24 24"/);
+  assert.equal(renderChromeRamCard({ available: false }, { tabs: [] }, 0), '');
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Third Review (v3) Regression Tests: C01–C02, H01–H04, M01–M06 + Appendix A
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ── v3 C01: Guessed Folder Identity MUST NEVER Authorize Recursive Deletion ──
+await test('v3 C01: lost-reply folder delete never issues removeTree for same-name remote folder, and confirmed non-empty folder refuses auto removeTree', async () => {
+  const url = 'https://example.org/a';
+
+  // 1. Appendix A probe: timed-out create + local delete + pre-existing remote Work folder (88) with child (89)
+  {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'A');
+
+    const folder = db.createBookmarkFolderAtomic({ name: 'Work', enqueue: true });
+    const calls = [];
+    const foreignTree = [{
+      id: '0',
+      children: [{
+        id: '1',
+        parentId: '0',
+        title: 'Bar',
+        children: [{
+          id: '88',
+          parentId: '1',
+          title: 'Work',
+          children: [{ id: '89', parentId: '88', title: 'Important', url }],
+        }],
+      }],
+    }];
+    bridge.callExtension = async (op, p) => {
+      calls.push([op, p]);
+      if (op === 'bookmarks.getTree') return foreignTree;
+      if (op === 'bookmarks.create') {
+        db.deleteFolderAtomicWithSync(folder.id);
+        throw new Error('timeout');
+      }
+      return {};
+    };
+    await bridge.flushBookmarkSyncQueue();
+    await bridge.flushBookmarkSyncQueue();
+
+    assert.equal(calls.some(([op]) => op === 'bookmarks.remove' || op === 'bookmarks.removeTree'), false, 'MUST NEVER issue remove or removeTree from a guessed name match!');
+    const ops = db.listSyncOps({ includeFailed: true });
+    assert.equal(ops.length, 1);
+    assert.equal(ops[0].status, 'review');
+    db.close();
+  }
+
+  // 2. Positive create ack for folder that acquired a child in Chrome MUST refuse automatic removeTree!
+  {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'A');
+
+    const folder = db.createBookmarkFolderAtomic({ name: 'TempDir', enqueue: true });
+    const calls = [];
+    bridge.callExtension = async (op, p) => {
+      calls.push([op, p]);
+      if (op === 'bookmarks.create') {
+        db.deleteFolderAtomicWithSync(folder.id);
+        return { id: '501' };
+      }
+      if (op === 'bookmarks.getSubTree') {
+        return [{ id: '501', title: 'TempDir', children: [{ id: '502', parentId: '501', title: 'Child', url }] }];
+      }
+      return {};
+    };
+    await bridge.flushBookmarkSyncQueue();
+    assert.equal(calls.some(([op]) => op === 'bookmarks.removeTree'), false, 'Must refuse removeTree when confirmed folder has children');
+    assert.equal(db.listSyncOps({ includeFailed: true }).some((o) => o.status === 'review'), true);
+    db.close();
+  }
+
+  // 3. Positive create ack for an EMPTY folder still performs compensating removeTree cleanly!
+  {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'A');
+
+    const folder = db.createBookmarkFolderAtomic({ name: 'EmptyTemp', enqueue: true });
+    const calls = [];
+    bridge.callExtension = async (op, p) => {
+      calls.push([op, p]);
+      if (op === 'bookmarks.create') {
+        db.deleteFolderAtomicWithSync(folder.id);
+        return { id: '601' };
+      }
+      if (op === 'bookmarks.getSubTree') return [{ id: '601', title: 'EmptyTemp', children: [] }];
+      if (op === 'bookmarks.removeTree') return { removed: true };
+      return [{ id: '0', children: [{ id: '1', parentId: '0', title: 'Bar', children: [] }] }];
+    };
+    await bridge.flushBookmarkSyncQueue();
+    assert.equal(calls.some(([op, p]) => op === 'bookmarks.removeTree' && p?.id === '601'), true);
+    db.close();
+  }
+});
+
+// ── v3 C02: First Connection Never Adopts Ownerless Legacy Remote Mutations ──
+await test('v3 C02: ownerless legacy remove/removeTree/update/move are quarantined to review and never sent to first connecting profile B', async () => {
+  const db = new ChromeBandDB(':memory:');
+  const bridge = new ExtensionBridge({ db });
+
+  // Simulate legacy pre-ownership queue rows
+  db.enqueueSyncOp('bookmarks.removeTree', { id: '42' });
+  db.enqueueSyncOp('bookmarks.remove', { id: '43' });
+  db.enqueueSyncOp('bookmarks.update', { id: '44', title: 'Stale' });
+  db.enqueueSyncOp('bookmarks.move', { id: '45', parentId: '1' });
+  // Plus one strictly local never-paired creation (should be adopted!)
+  const localNew = db.createBookmarkItemAtomic({ url: 'https://example.org/local-new', title: 'Local New', enqueue: true });
+
+  // Upgrade migration twice (idempotent)
+  db._quarantineLegacyAndInterruptedSyncOps();
+  db._quarantineLegacyAndInterruptedSyncOps();
+
+  // First ever profile B connects
+  attachTestProfile(bridge, 'B');
+  const sent = [];
+  bridge.callExtension = async (op, p) => {
+    sent.push([op, p]);
+    if (op === 'bookmarks.create') return { id: '701' };
+    return [{ id: '0', children: [{ id: '1', parentId: '0', title: 'Bar', children: [{ id: '701', parentId: '1', url: 'https://example.org/local-new', title: 'Local New' }] }] }];
+  };
+  await bridge.flushBookmarkSyncQueue();
+
+  // Zero legacy remote mutations dispatched to B!
+  assert.equal(sent.some(([op]) => op !== 'bookmarks.create' && op !== 'bookmarks.getTree'), false, `Legacy remote ops must never fire: ${JSON.stringify(sent)}`);
+  assert.equal(sent.filter(([op]) => op === 'bookmarks.create').length, 1);
+  assert.equal(db.getItem(localNew.id).chrome_bookmark_id, '701');
+  const reviewOps = db.listSyncOps({ includeFailed: true }).filter((o) => o.status === 'review');
+  assert.equal(reviewOps.length, 4, 'All 4 ownerless legacy remote-ID mutations must remain quarantined in review');
+  db.close();
+});
+
+// ── v3 H01: Invalid/Partial Tree Rejected BEFORE Reconciliation (Zero 2nd Create) ─
+await test('v3 H01: partial/malformed Chrome trees never cause a second bookmarks.create after timeout', async () => {
+  const badTrees = [
+    [{ id: '1' }],
+    [{ id: '0', children: [{ id: '1', parentId: '0', children: [{ id: '10', parentId: '99', url: 'https://example.org/x', title: 'WrongParent' }] }] }],
+    [{ id: '0', children: [{ id: '1', parentId: '0', children: [{ id: '10', parentId: '1', url: 'https://example.org/x', title: 'Dup1' }, { id: '10', parentId: '1', url: 'https://example.org/y', title: 'Dup2' }] }] }],
+  ];
+  for (const badTree of badTrees) {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'A');
+    db.createBookmarkFolderAtomic({ name: 'Work', enqueue: true });
+    const calls = [];
+    bridge.callExtension = async (op, p) => {
+      calls.push([op, p]);
+      if (op === 'bookmarks.getTree') return badTree;
+      if (op === 'bookmarks.create') throw new Error('timeout');
+      return {};
+    };
+    await bridge.flushBookmarkSyncQueue();
+    await bridge.flushBookmarkSyncQueue();
+    assert.equal(calls.filter(([op]) => op === 'bookmarks.create').length, 1, 'Must never issue a 2nd create after rejected tree');
+    assert.equal(db.listSyncOps({ includeFailed: true })[0].status, 'uncertain');
+    db.close();
+  }
+});
+
+// ── v3 H02: Lossless Transactional Profile Mirror Round-Trip (Snapshots + Baselines) ─
+await test('v3 H02: profile switch A -> B -> A preserves snapshots, watch baselines, tags, revisions, and rolls back atomically on mid-switch failure', async () => {
+  const db = new ChromeBandDB(':memory:');
+  const bridge = new ExtensionBridge({ db });
+  attachTestProfile(bridge, 'A');
+
+  const url = 'https://example.org/a';
+  const item = db.createBookmarkItemAtomic({ url, title: 'Archived Article', chromeBookmarkId: '11' });
+  db.setItemTags(item.id, ['research', 'offline']);
+  db.upsertWatchConfig(item.id, { enabled: false, intervalMin: 30, fetchMode: 'auto' });
+  db.commitWatchScanResult(item.id, {
+    configKey: 'k1',
+    contentHash: 'h1',
+    extractedText: 'baseline text',
+    httpStatus: 200,
+    healthDetail: '200 OK',
+  });
+  db.saveSnapshot(item.id, { contentHash: 's1', extractedText: 'snap 1' });
+  db.saveSnapshot(item.id, { contentHash: 's2', extractedText: 'snap 2' });
+  db.updateItem(item.id, { url: 'https://example.org/a-v2' });
+  db.saveSnapshot(item.id, { contentHash: 's3', extractedText: 'snap 3 rev2' });
+
+  assert.equal(db.listSnapshots(item.id, 10, { allRevisions: true }).length, 3);
+  assert.equal(db.getLatestSnapshot(item.id).extracted_text, 'snap 3 rev2');
+
+  // 1. Injected failure between archive and activation MUST roll back atomically!
+  assert.throws(
+    () => bridge.confirmProfileReplacement('B', { onBeforeActivate: () => { throw new Error('Simulated disk/SQL failure'); } }),
+    /Simulated disk/
+  );
+  assert.equal(db.getSetting('paired_profile_id'), 'A');
+  assert.equal(db.listSnapshots(item.id, 10, { allRevisions: true }).length, 3);
+
+  // 2. Full round-trip A -> B (with overlapping chrome ID '11') -> A preserves ALL snapshots, tags, revisions & watch config!
+  bridge.confirmProfileReplacement('B');
+  attachTestProfile(bridge, 'B');
+  const itemB = db.createBookmarkItemAtomic({ url: 'https://b.example/', title: 'B Item', chromeBookmarkId: '11' });
+  assert.equal(db.listItems({ space: 'bookmark' }).length, 1);
+  assert.equal(db.listItems({ space: 'bookmark' })[0].id, itemB.id);
+
+  bridge.confirmProfileReplacement('A');
+  attachTestProfile(bridge, 'A');
+  const restored = db.getItem(item.id);
+  assert.ok(restored);
+  assert.equal(restored.url_revision, 2);
+  assert.deepEqual(restored.tags.map((t) => t.name).sort(), ['offline', 'research']);
+  assert.equal(db.listSnapshots(item.id, 10, { allRevisions: true }).length, 3, 'All 3 snapshots across revisions must survive A -> B -> A');
+  assert.equal(db.getLatestSnapshot(item.id).extracted_text, 'snap 3 rev2');
+  assert.equal(db.getWatchConfig(item.id).enabled, 0);
+  db.close();
+});
+
+// ── v3 H03: Separate Sync Counts, Safe Dismiss Audit, and Unblocking Switch ──
+await test('v3 H03: countSyncOps separates review/failed/uncertain, dismissSyncOp refuses in-flight, logs audit, and unblocks profile switch', async () => {
+  const db = new ChromeBandDB(':memory:');
+  const bridge = new ExtensionBridge({ db });
+  attachTestProfile(bridge, 'A');
+
+  db.enqueueSyncOp('bookmarks.create', { title: 'legacy' }, { ownerProfileId: 'A', status: 'review' });
+  db.enqueueSyncOp('bookmarks.move', { id: '10', parentId: '1' }, { ownerProfileId: 'A', status: 'failed' });
+  db.enqueueSyncOp('bookmarks.create', { title: 'unc', url: 'https://example.org/u' }, { ownerProfileId: 'A', localId: 'loc1', status: 'uncertain' });
+  const seeded = db.listSyncOps({ includeFailed: true });
+  const revId = seeded.find((o) => o.status === 'review').id;
+  const failId = seeded.find((o) => o.status === 'failed').id;
+  const uncId = seeded.find((o) => o.status === 'uncertain').id;
+
+  const c1 = db.countSyncOps('A');
+  assert.equal(c1.review, 1);
+  assert.equal(c1.failed, 1);
+  assert.equal(c1.uncertain, 1);
+  assert.equal(c1.unresolved, 3);
+
+  // Retry resets ONLY failed (leaves review & uncertain intact)
+  db.retryFailedSyncOps();
+  const afterRetry = db.countSyncOps('A');
+  assert.equal(afterRetry.failed, 0);
+  assert.equal(afterRetry.review, 1);
+  assert.equal(afterRetry.uncertain, 1);
+
+  // Cannot dismiss an actively in-flight op!
+  db.markSyncOpInFlight(failId, true);
+  assert.throws(() => db.dismissSyncOp(failId), /in flight/i);
+  db.markSyncOpInFlight(failId, false);
+
+  // Profile switch blocked until all unresolved ops for A are resolved/dismissed
+  assert.throws(() => bridge.confirmProfileReplacement('B'), /unresolved/i);
+
+  // Dismissing each op logs an audit entry and unblocks switching to B!
+  db.dismissSyncOp(revId, { reason: 'Reviewed' });
+  db.dismissSyncOp(failId, { reason: 'Reviewed' });
+  db.dismissSyncOp(uncId, { reason: 'Reviewed' });
+  assert.equal(db.listSyncResolutions().length, 3);
+  assert.equal(db.countSyncOps('A').unresolved, 0);
+
+  bridge.confirmProfileReplacement('B');
+  assert.equal(db.getSetting('paired_profile_id'), 'B');
+  db.close();
+});
+
+// ── v3 H04: Static Relative Import Resolution Gate Across All First-Party JS ─
+await test('v3 H04: every relative JS import in app/src and extension resolves to an existing file on disk', async () => {
+  const missing = [];
+  const importRe = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!['node_modules', 'dist', 'ai', 'ort', 'models'].includes(ent.name)) walk(full);
+      } else if (/\.(js|mjs)$/.test(ent.name)) {
+        const text = fs.readFileSync(full, 'utf8');
+        let m;
+        while ((m = importRe.exec(text)) !== null) {
+          const resolved = path.resolve(path.dirname(full), m[1]);
+          if (!fs.existsSync(resolved)) {
+            missing.push(`${path.relative(repoRoot, full)} -> ${m[1]}`);
+          }
+        }
+      }
+    }
+  };
+  walk(path.join(repoRoot, 'app', 'src'));
+  walk(extDir);
+  assert.deepEqual(missing, [], `Broken relative imports: ${missing.join(', ')}`);
+});
+
+// ── v3 M01: Stale Scanner Failure Never Marks Replacement URL Broken ─────────
+await test('v3 M01: stale request failure, delayed 404, or disabled watch makes zero writes against replacement URL', async () => {
+  const db = new ChromeBandDB(':memory:');
+  const url = 'https://example.org/a';
+  const id = db.stashTab({ url, title: 'old' }).item.id;
+  db.upsertWatchConfig(id, { enabled: true });
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Appendix A probe: URL replaced while old request is in flight, then old request throws!
+    globalThis.fetch = async () => {
+      db.updateItem(id, { url: 'https://example.net/new' });
+      throw new Error('old request failed');
+    };
+    const r1 = await new UrlScanner({ db }).scanItem(id);
+    assert.equal(r1.staleUrlRevision, true);
+    assert.equal(db.getItem(id).watch_status, 'watching', 'Replacement URL must NOT be marked error');
+    assert.equal(db.getWatchConfig(id).health_detail, '', 'Replacement URL must NOT inherit old error detail');
+
+    // 2. Delayed HTTP 404 after watch disabled must NOT overwrite status!
+    globalThis.fetch = async () => {
+      db.upsertWatchConfig(id, { enabled: false });
+      return new Response('Not found', { status: 404 });
+    };
+    const r2 = await new UrlScanner({ db }).scanItem(id);
+    assert.equal(r2.staleUrlRevision, true);
+    assert.equal(db.getItem(id).watch_status, 'idle');
+  } finally {
+    globalThis.fetch = origFetch;
+    db.close();
+  }
+});
+
+// ── v3 M03: Invalid Snapshot Handle & Partial Telemetry Accounting ───────────
+await test('v3 M03: chrome-memory reports unavailable on invalid snapshot handle and never mixes working set into zero private commit', async () => {
+  const src = fs
+    .readFileSync(path.join(backendDir, 'chrome-memory.js'), 'utf8')
+    .replace("import { dlopen } from 'tjs:ffi';", 'const dlopen = () => { throw new Error("stub"); };');
+  const { ChromeMemoryMonitor } = await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
+
+  // 1. Appendix A probe: invalid snapshot handle (-1) MUST return available: false, status: 'snapshot-failed'!
+  const m1 = new ChromeMemoryMonitor();
+  m1.available = true;
+  m1.kernel32 = {
+    symbols: {
+      CreateToolhelp32Snapshot: () => -1,
+      GlobalMemoryStatusEx: () => 0,
+    },
+  };
+  const s1 = m1.sample({ force: true });
+  assert.equal(s1.available, false);
+  assert.equal(s1.status, 'snapshot-failed');
+  assert.equal(s1.privateGiB, 0);
+
+  // 2. Partial access failure + valid zero private usage does NOT substitute WorkingSet into PrivateUsage!
+  const fakeProcs = [
+    { pid: 101, exe: 'chrome.exe', openOk: true, ws: 200n * 1024n * 1024n, priv: 0n },
+    { pid: 102, exe: 'chrome.exe', openOk: false, ws: 0n, priv: 0n },
+  ];
+  let idx = 0;
+  const writeEntry = (buf, proc) => {
+    buf.fill(0);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, 304, true);
+    dv.setUint32(8, proc.pid, true);
+    for (let i = 0; i < proc.exe.length; i++) buf[44 + i] = proc.exe.charCodeAt(i);
+  };
+  const m2 = new ChromeMemoryMonitor();
+  m2.available = true;
+  m2.kernel32 = {
+    symbols: {
+      CreateToolhelp32Snapshot: () => 77,
+      Process32First: (_h, buf) => { idx = 0; writeEntry(buf, fakeProcs[0]); return 1; },
+      Process32Next: (_h, buf) => { idx++; if (idx >= fakeProcs.length) return 0; writeEntry(buf, fakeProcs[idx]); return 1; },
+      OpenProcess: (_a, _b, pid) => (fakeProcs.find((p) => p.pid === pid)?.openOk ? pid : 0),
+      K32GetProcessMemoryInfo: (hProc, buf) => {
+        const proc = fakeProcs.find((p) => p.pid === hProc);
+        const dv = new DataView(buf.buffer);
+        dv.setBigUint64(16, proc.ws, true);
+        dv.setBigUint64(72, proc.priv, true);
+        return 1;
+      },
+      GlobalMemoryStatusEx: () => 0,
+      CloseHandle: () => 1,
+    },
+  };
+  const s2 = m2.sample({ force: true });
+  assert.equal(s2.available, true);
+  assert.equal(s2.status, 'partial');
+  assert.equal(s2.matchedCount, 2);
+  assert.equal(s2.sampledCount, 1);
+  assert.equal(s2.failedCount, 1);
+  assert.equal(s2.privateBytes, 0, 'Must NEVER substitute workingSetBytes into privateBytes');
+  assert.equal(s2.workingSetBytes, 200 * 1024 * 1024);
+});
+
+// ── v3 M02 & M04: Extension Verified Bulk Discard & Isolated Concurrent Restores ─
+await test('v3 M02 & M04: real extension background.js re-checks discard eligibility live and isolates concurrent session restore checkpoints', async () => {
+  const bgSrc = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  const sharedSessionStore = {};
+  let nextTabId = 400;
+  let nextWinId = 700;
+
+  function bootWorker({ tabsMap, windowsSet }) {
+    const sentMessages = [];
+    const discardedIds = [];
+    const mkListener = () => ({ addListener() {} });
+    const fakeChrome = {
+      storage: {
+        session: {
+          get: async (query) => {
+            const out = {};
+            for (const [k, def] of Object.entries(query || {})) {
+              out[k] = Object.prototype.hasOwnProperty.call(sharedSessionStore, k) ? sharedSessionStore[k] : def;
+            }
+            return out;
+          },
+          set: async (obj) => { Object.assign(sharedSessionStore, obj); },
+        },
+        local: { get: async (d) => d, set: async () => {} },
+      },
+      action: { setBadgeText: async () => {}, setBadgeTextColor: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+      alarms: { create() {}, onAlarm: mkListener() },
+      commands: { onCommand: mkListener() },
+      runtime: { onInstalled: mkListener(), onStartup: mkListener(), onMessage: mkListener(), getManifest: () => ({ version: '0.8.0' }), getURL: (p) => p },
+      bookmarks: { onCreated: mkListener(), onChanged: mkListener(), onMoved: mkListener(), onRemoved: mkListener(), onChildrenReordered: mkListener(), onImportEnded: mkListener() },
+      windows: {
+        get: async (id) => (windowsSet.has(id) ? { id } : Promise.reject(new Error('No window'))),
+        create: async ({ url }) => {
+          const wid = nextWinId++;
+          const tid = nextTabId++;
+          windowsSet.add(wid);
+          const tab = { id: tid, windowId: wid, url, pinned: false };
+          tabsMap.set(tid, tab);
+          return { id: wid, tabs: [tab] };
+        },
+      },
+      tabs: {
+        onCreated: mkListener(), onUpdated: mkListener(), onRemoved: mkListener(), onMoved: mkListener(), onActivated: mkListener(), onAttached: mkListener(), onDetached: mkListener(),
+        query: async () => Array.from(tabsMap.values()),
+        get: async (id) => {
+          const t = tabsMap.get(id);
+          if (!t) throw new Error('No tab');
+          return t;
+        },
+        create: async ({ windowId, url, pinned }) => {
+          const tid = nextTabId++;
+          const tab = { id: tid, windowId: windowId ?? 700, url, pinned: !!pinned };
+          tabsMap.set(tid, tab);
+          return tab;
+        },
+        discard: async (id) => {
+          discardedIds.push(id);
+          const t = tabsMap.get(id);
+          if (t) t.discarded = true;
+          return t;
+        },
+      },
+      tabGroups: { onCreated: mkListener(), onUpdated: mkListener(), onRemoved: mkListener() },
+    };
+
+    const ctx = vm.createContext({
+      chrome: fakeChrome, console, URL, Set, Map, TextDecoder, TextEncoder, Uint8Array, AbortController,
+      setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto,
+      fetch: async () => new Response('', { status: 200 }),
+      WebSocket: class FakeWS { constructor() { this.readyState = 3; } close() {} send() {} },
+    });
+    vm.runInContext(`${bgSrc}\nglobalThis.__cbTest = { handleRpcCall };`, ctx);
+    ctx.sendJson = (m) => sentMessages.push(m);
+    const callRpc = async (action, payload) => {
+      const myId = `rpc_${Math.random().toString(36).slice(2, 8)}`;
+      await ctx.__cbTest.handleRpcCall({ id: myId, action, payload });
+      const reply = sentMessages.find((m) => m.type === 'rpc.result' && m.id === myId);
+      assert.ok(reply, `Expected rpc.result for ${action}`);
+      if (!reply.ok) throw new Error(reply.error);
+      return reply.result;
+    };
+    return { callRpc, discardedIds };
+  }
+
+  // 1. M02: Bulk discard skips newly pinned, audible, active, navigated, already-discarded, and closed tabs!
+  {
+    const tabsMap = new Map([
+      [1, { id: 1, url: 'https://a.example/', pinned: true, active: false, audible: false, discarded: false }],
+      [2, { id: 2, url: 'https://b.example/', pinned: false, active: false, audible: true, discarded: false }],
+      [3, { id: 3, url: 'https://c.example/', pinned: false, active: false, audible: false, discarded: false, pendingUrl: 'https://other.example/' }],
+      [4, { id: 4, url: 'https://d.example/', pinned: false, active: false, audible: false, discarded: false }],
+    ]);
+    const w = bootWorker({ tabsMap, windowsSet: new Set([1]) });
+    const res = await w.callRpc('tabs.discard', {
+      expectedTabs: [
+        { id: 1, url: 'https://a.example/', skipPinned: true, skipActive: true, skipAudible: true },
+        { id: 2, url: 'https://b.example/', skipPinned: true, skipActive: true, skipAudible: true },
+        { id: 3, url: 'https://c.example/', skipPinned: true, skipActive: true, skipAudible: true },
+        { id: 4, url: 'https://d.example/', skipPinned: true, skipActive: true, skipAudible: true },
+        { id: 99, url: 'https://gone.example/', skipPinned: true, skipActive: true, skipAudible: true },
+      ],
+    });
+    assert.deepEqual(Array.from(res.discarded), [4]);
+    assert.equal(res.skippedTabs.find((s) => s.id === 1)?.reason, 'pinned');
+    assert.equal(res.skippedTabs.find((s) => s.id === 2)?.reason, 'audible');
+    assert.equal(res.skippedTabs.find((s) => s.id === 3)?.reason, 'navigated');
+    assert.equal(res.skippedTabs.find((s) => s.id === 99)?.reason, 'already-closed');
+    assert.deepEqual(w.discardedIds, [4]);
+  }
+
+  // 2. M04: Two concurrent restores with distinct opIds write isolated storage keys & never overwrite each other across restart!
+  {
+    const tabsMap = new Map();
+    const windowsSet = new Set();
+    const w1 = bootWorker({ tabsMap, windowsSet });
+    const sA = [{ url: 'https://dup.example/', window_key: 'w1' }, { url: 'https://dup.example/', window_key: 'w1' }];
+    const sB = [{ url: 'https://other.example/', window_key: 'w2' }];
+
+    const [rA, rB] = await Promise.all([
+      w1.callRpc('sessions.restore', { operationId: 'op_concurrent_A', tabs: sA }),
+      w1.callRpc('sessions.restore', { operationId: 'op_concurrent_B', tabs: sB }),
+    ]);
+    assert.equal(rA.opened, 2);
+    assert.equal(rA.resumePersisted, true);
+    assert.equal(rB.opened, 1);
+    assert.equal(rB.resumePersisted, true);
+    assert.ok(sharedSessionStore['cb_restore_op_op_concurrent_A']);
+    assert.ok(sharedSessionStore['cb_restore_op_op_concurrent_B']);
+
+    // Cold worker restart + retry both ops -> ZERO duplicate tabs opened!
+    const w2 = bootWorker({ tabsMap, windowsSet });
+    const rA2 = await w2.callRpc('sessions.restore', { operationId: 'op_concurrent_A', tabs: sA });
+    const rB2 = await w2.callRpc('sessions.restore', { operationId: 'op_concurrent_B', tabs: sB });
+    assert.equal(rA2.opened, 0);
+    assert.equal(rA2.skipped, 2);
+    assert.equal(rB2.opened, 0);
+    assert.equal(rB2.skipped, 1);
+    assert.equal(tabsMap.size, 3);
   }
 });
 

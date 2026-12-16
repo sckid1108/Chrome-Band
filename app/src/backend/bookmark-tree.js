@@ -1,0 +1,107 @@
+// Pure Chrome bookmark tree validator and O(N) candidate index.
+// Shared by db.js (tree import) and bridge.js (uncertain-create reconciliation) so
+// partial/malformed trees are rejected BEFORE any queue transition, binding, or import.
+
+export function validateAndIndexChromeBookmarkTree(treeNodes) {
+  if (!Array.isArray(treeNodes) || treeNodes.length === 0) {
+    return { ok: false, reason: 'Empty bookmark tree rejected to prevent data loss' };
+  }
+  const rootNode = treeNodes.find((n) => n && typeof n === 'object' && String(n.id) === '0');
+  if (!rootNode || !Array.isArray(rootNode.children) || rootNode.children.length === 0) {
+    return {
+      ok: false,
+      reason: 'Partial or truncated bookmark tree rejected: missing complete root envelope (id "0" with children)',
+    };
+  }
+
+  const seenAllIds = new Set();
+  const incomingFolderIds = new Set();
+  const incomingItemIds = new Set();
+  const nodes = [];
+  const byId = new Map();
+  const byKey = new Map();
+  let hasStandardChildRoot = false;
+
+  const validate = (node, depth = 0, expectedParentId = null) => {
+    if (!node || typeof node !== 'object' || node.id === undefined || node.id === null) {
+      return 'Malformed bookmark node missing id';
+    }
+    const cid = String(node.id);
+    if (!cid) return 'Empty Chrome bookmark id';
+    if (seenAllIds.has(cid)) return `Duplicate Chrome bookmark id in tree: ${cid}`;
+    seenAllIds.add(cid);
+
+    const actualParentId =
+      node.parentId !== undefined && node.parentId !== null
+        ? String(node.parentId)
+        : expectedParentId !== null
+          ? String(expectedParentId)
+          : '';
+    if (
+      depth > 0 &&
+      expectedParentId !== null &&
+      node.parentId !== undefined &&
+      node.parentId !== null &&
+      String(node.parentId) !== String(expectedParentId)
+    ) {
+      return `Bookmark node "${cid}" parentId "${node.parentId}" does not match tree parent "${expectedParentId}"`;
+    }
+
+    if (node.url !== undefined && node.url !== null && node.url !== '') {
+      if (typeof node.url !== 'string') return `Invalid bookmark URL on id ${cid}`;
+      if (depth < 2) return `Unexpected bookmark item at root depth (${cid})`;
+      incomingItemIds.add(cid);
+      const rec = {
+        id: cid,
+        parentId: actualParentId,
+        title: String(node.title || ''),
+        url: String(node.url || ''),
+        isFolder: false,
+        childCount: 0,
+      };
+      nodes.push(rec);
+      byId.set(cid, rec);
+      const k = `I|${rec.parentId}|${rec.title.trim()}|${rec.url.trim()}`;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(rec);
+    } else {
+      if (!Array.isArray(node.children)) {
+        return `Partial folder fragment rejected: folder "${cid}" is missing explicit children array`;
+      }
+      if (cid !== '0') {
+        incomingFolderIds.add(cid);
+        if (depth === 1 && (cid === '1' || cid === '2')) hasStandardChildRoot = true;
+        const rec = {
+          id: cid,
+          parentId: actualParentId,
+          title: String(node.title || ''),
+          url: '',
+          isFolder: true,
+          childCount: node.children.length,
+        };
+        nodes.push(rec);
+        byId.set(cid, rec);
+        const k = `F|${rec.parentId}|${rec.title.trim()}|`;
+        if (!byKey.has(k)) byKey.set(k, []);
+        byKey.get(k).push(rec);
+      }
+      for (const ch of node.children) {
+        const err = validate(ch, depth + 1, cid);
+        if (err) return err;
+      }
+    }
+    return null;
+  };
+
+  for (const root of treeNodes) {
+    const err = validate(root, 0, null);
+    if (err) return { ok: false, reason: err };
+  }
+  if (!hasStandardChildRoot) {
+    return {
+      ok: false,
+      reason: 'Incomplete bookmark tree rejected: missing standard root folder ("1" or "2") under root "0"',
+    };
+  }
+  return { ok: true, nodes, byId, byKey, incomingFolderIds, incomingItemIds };
+}

@@ -1,7 +1,7 @@
 // Chrome-Band Desktop Band UI Controller (Vanilla ES Module)
 // Note: Never declare a top-level `chrome` identifier on WebView2!
 
-import { esc, isScannerEntryBroken, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
+import { esc, isScannerEntryBroken, renderChromeRamCard, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
 import { SemanticEngine, buildFolderBreadcrumb, deriveShortFolderName } from './semantic.js';
 
 const $ = (id) => document.getElementById(id);
@@ -50,6 +50,8 @@ const state = {
   customSounds: [],
   staleTabCount: 0,
   storageStats: null,
+  chromeMemory: null,
+  chromeRamPeakGb: 0,
   live: { connected: false, tabs: [], windows: [], groups: [], duplicateCanonicalUrls: [] },
   inboxItems: [],
   bookmarkItems: [],
@@ -60,6 +62,10 @@ const state = {
   scannerEntries: [],
   pendingSyncCount: 0,
   failedSyncCount: 0,
+  reviewSyncCount: 0,
+  uncertainSyncCount: 0,
+  unresolvedSyncCount: 0,
+  syncQueueItems: [],
   bookmarkQuarantine: null,
   scannerMetrics: { overdueCount: 0, maxLatenessMs: 0, activeScans: 0 },
 };
@@ -330,20 +336,25 @@ function renderHeaderAndCounts() {
 
   $('footerSummary').textContent = `${state.inboxItems.length} stashed · ${state.bookmarkItems.length} bookmarks · port ${state.settings.bridgePort}`;
   const syncBadge = $('footerSyncBadge');
-  const hasConflict = !!state.live?.profileConflict || !!state.bookmarkQuarantine || state.failedSyncCount > 0;
+  const attentionSyncCount = (state.reviewSyncCount || 0) + (state.failedSyncCount || 0) + (state.uncertainSyncCount || 0);
+  const hasConflict = !!state.live?.profileConflict || !!state.bookmarkQuarantine || attentionSyncCount > 0;
   if (hasConflict) {
     syncBadge.textContent = state.live?.profileConflict
       ? 'Profile conflict'
       : state.bookmarkQuarantine
         ? 'Sync paused'
-        : `${state.failedSyncCount} sync failed`;
+        : state.reviewSyncCount > 0
+          ? `${state.reviewSyncCount} sync review`
+          : state.failedSyncCount > 0
+            ? `${state.failedSyncCount} sync failed`
+            : `${state.uncertainSyncCount} sync uncertain`;
     syncBadge.className = 'badge badge-error badge-xs cursor-pointer';
-    syncBadge.title = 'Click to open Settings and review sync safety alert';
+    syncBadge.title = 'Click to open Settings and inspect or resolve sync queue items';
     syncBadge.classList.remove('hidden');
   } else if (state.pendingSyncCount > 0) {
     syncBadge.textContent = `${state.pendingSyncCount} queued for Chrome`;
-    syncBadge.className = 'badge badge-warning badge-xs';
-    syncBadge.title = 'Bookmark edits waiting for Chrome to reconnect';
+    syncBadge.className = 'badge badge-warning badge-xs cursor-pointer';
+    syncBadge.title = 'Bookmark edits waiting for Chrome to reconnect — click to inspect in Settings';
     syncBadge.classList.remove('hidden');
   } else {
     syncBadge.classList.add('hidden');
@@ -491,6 +502,8 @@ function renderContent() {
     area.innerHTML = renderLiveTabsView(state.live, state.search, bridgePort, {
       liveScores,
       liveSuggestions: semanticEngine.enabled ? semanticEngine.liveSuggestions : null,
+      chromeMemory: state.chromeMemory,
+      ramPeakGb: state.chromeRamPeakGb,
     });
     return;
   }
@@ -603,6 +616,10 @@ async function drainRefreshQueue() {
       if (p.storageStats !== undefined) state.storageStats = p.storageStats;
       if (p.pendingSyncCount !== undefined) state.pendingSyncCount = p.pendingSyncCount;
       if (p.failedSyncCount !== undefined) state.failedSyncCount = p.failedSyncCount;
+      if (p.reviewSyncCount !== undefined) state.reviewSyncCount = p.reviewSyncCount;
+      if (p.uncertainSyncCount !== undefined) state.uncertainSyncCount = p.uncertainSyncCount;
+      if (p.unresolvedSyncCount !== undefined) state.unresolvedSyncCount = p.unresolvedSyncCount;
+      if (p.syncQueueItems !== undefined) state.syncQueueItems = p.syncQueueItems;
       if (p.bookmarkQuarantine !== undefined) state.bookmarkQuarantine = p.bookmarkQuarantine;
       renderAll();
       if (state.settings.semantic?.enabled && semanticEngine.status === 'ready' && (p.inboxItems || p.bookmarkItems)) {
@@ -624,6 +641,65 @@ async function refreshScopes(scopes = ['all']) {
   await drainRefreshQueue();
 }
 
+let chromeRamPollTimer = null;
+let chromeRamBurstTimer = null;
+let chromeRamPollBusy = false;
+
+function updateChromeMemoryState(mem, { renderInPlace = true } = {}) {
+  if (!mem) return;
+  state.chromeMemory = mem;
+  // M03 (Review v3): Exclude unavailable, zero-process, or partial samples from session peak calculations!
+  const privGiB = Number(mem.privateGiB ?? mem.gb) || 0;
+  if (mem.available && mem.status === 'ok' && (mem.sampledCount || 0) > 0 && privGiB > state.chromeRamPeakGb) {
+    state.chromeRamPeakGb = privGiB;
+  }
+  if (renderInPlace && state.view === 'live') {
+    const existing = $('liveChromeRamCard');
+    const html = renderChromeRamCard(state.chromeMemory, state.live, state.chromeRamPeakGb);
+    if (existing && html) {
+      existing.outerHTML = html;
+    } else if (existing && !html) {
+      existing.remove();
+    } else if (!existing && html) {
+      renderContent();
+    }
+  }
+}
+
+async function pollChromeMemory({ force = false } = {}) {
+  if (chromeRamPollBusy) return;
+  if (!force && (state.view !== 'live' || document.hidden)) return;
+  chromeRamPollBusy = true;
+  try {
+    const mem = await tiny.api.call('getChromeMemory', { force });
+    if (mem) updateChromeMemoryState(mem, { renderInPlace: true });
+  } catch {
+    // non-fatal telemetry failure
+  } finally {
+    chromeRamPollBusy = false;
+  }
+}
+
+function schedulePostActionRamRefresh() {
+  if (chromeRamBurstTimer) clearTimeout(chromeRamBurstTimer);
+  chromeRamBurstTimer = setTimeout(() => {
+    chromeRamBurstTimer = null;
+    pollChromeMemory({ force: true }).catch(() => {});
+  }, 850);
+}
+
+function startChromeMemoryPoller() {
+  if (chromeRamPollTimer) return;
+  chromeRamPollTimer = setInterval(() => {
+    pollChromeMemory({ force: false }).catch(() => {});
+  }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.view === 'live') {
+      pollChromeMemory({ force: true }).catch(() => {});
+    }
+  });
+}
+
 function applyBootstrapData(data) {
   state.settings = data.settings;
   state.dbPath = data.dbPath;
@@ -631,6 +707,7 @@ function applyBootstrapData(data) {
   state.customSounds = data.customSounds || [];
   state.staleTabCount = data.staleTabCount || 0;
   state.storageStats = data.storageStats || null;
+  if (data.chromeMemory) updateChromeMemoryState(data.chromeMemory, { renderInPlace: false });
   state.live = data.live;
   state.inboxItems = data.inboxItems;
   state.bookmarkItems = data.bookmarkItems;
@@ -641,6 +718,10 @@ function applyBootstrapData(data) {
   state.scannerEntries = data.scannerEntries || [];
   state.pendingSyncCount = data.pendingSyncCount || 0;
   state.failedSyncCount = data.failedSyncCount || 0;
+  state.reviewSyncCount = data.reviewSyncCount || 0;
+  state.uncertainSyncCount = data.uncertainSyncCount || 0;
+  state.unresolvedSyncCount = data.unresolvedSyncCount || 0;
+  state.syncQueueItems = data.syncQueueItems || [];
   state.bookmarkQuarantine = data.bookmarkQuarantine || null;
   state.scannerMetrics = data.scannerMetrics || state.scannerMetrics;
 }
@@ -773,26 +854,107 @@ function openSettingsModal() {
   if ($('privacyThirdPartyFaviconToggle')) $('privacyThirdPartyFaviconToggle').checked = !!priv.thirdPartyFaviconLookup;
   if ($('privacyBgHealthToggle')) $('privacyBgHealthToggle').checked = !!priv.backgroundHealthAudit;
 
-  // Sync Safety & Profile Conflict Alerts (R02 / R04)
+  renderSyncSafetyUI();
+  refreshSyncQueueInSettings().catch(() => {});
+
+  renderDockControls();
+  $('settingsModal').showModal();
+}
+
+function renderSyncSafetyUI() {
   const conflict = state.live?.profileConflict || null;
   const quarantine = state.bookmarkQuarantine || null;
-  const hasFailedSync = state.failedSyncCount > 0;
-  $('syncSafetyBox')?.classList.toggle('hidden', !conflict && !quarantine && !hasFailedSync);
+  const ops = Array.isArray(state.syncQueueItems) ? state.syncQueueItems : [];
+  const reviewCnt = state.reviewSyncCount || ops.filter((o) => o.status === 'review').length;
+  const failedCnt = state.failedSyncCount || ops.filter((o) => o.status === 'failed').length;
+  const uncertainCnt = state.uncertainSyncCount || ops.filter((o) => o.status === 'uncertain').length;
+  const pendingCnt = ops.filter((o) => o.status === 'pending').length;
+  const hasQueueItems = ops.length > 0 || reviewCnt > 0 || failedCnt > 0 || uncertainCnt > 0 || pendingCnt > 0;
+
+  $('syncSafetyBox')?.classList.toggle('hidden', !conflict && !quarantine && !hasQueueItems);
   $('profileConflictRow')?.classList.toggle('hidden', !conflict);
   if (conflict && $('profileConflictDetail')) {
-    $('profileConflictDetail').textContent = `Paired profile ${conflict.existingProfileId} vs incoming ${conflict.incomingProfileId}. Confirm to switch profiles.`;
+    $('profileConflictDetail').textContent = `Paired profile ${conflict.existingProfileId} vs incoming ${conflict.incomingProfileId}. Resolve any remaining queue items below before confirming switch.`;
   }
   $('bookmarkQuarantineRow')?.classList.toggle('hidden', !quarantine);
   if (quarantine && $('bookmarkQuarantineDetail')) {
     $('bookmarkQuarantineDetail').textContent = `Incoming Chrome tree was missing ${quarantine.wouldDeleteCount} of ${quarantine.existingCount} mirrored bookmarks — pruning was paused to protect your data.`;
   }
-  $('failedSyncOpsRow')?.classList.toggle('hidden', !hasFailedSync);
-  if (hasFailedSync && $('failedSyncOpsDetail')) {
-    $('failedSyncOpsDetail').textContent = `${state.failedSyncCount} bookmark sync operation(s) failed and were preserved in the queue.`;
+  $('failedSyncOpsRow')?.classList.toggle('hidden', !hasQueueItems);
+
+  const badgesEl = $('syncQueueBadges');
+  if (badgesEl) {
+    badgesEl.innerHTML = [
+      reviewCnt > 0 ? `<span class="badge badge-error badge-xs">${reviewCnt} review</span>` : '',
+      failedCnt > 0 ? `<span class="badge badge-warning badge-xs">${failedCnt} failed</span>` : '',
+      uncertainCnt > 0 ? `<span class="badge badge-info badge-xs">${uncertainCnt} uncertain</span>` : '',
+      pendingCnt > 0 ? `<span class="badge badge-ghost badge-xs">${pendingCnt} pending</span>` : '',
+    ]
+      .filter(Boolean)
+      .join('');
+  }
+  if ($('failedSyncOpsDetail')) {
+    $('failedSyncOpsDetail').textContent =
+      reviewCnt > 0
+        ? 'Items marked "review" require inspection and explicit dismissal before profile switching or retry.'
+        : failedCnt > 0
+          ? `${failedCnt} failed bookmark operation(s) can be retried or dismissed individually below.`
+          : `${ops.length} queued bookmark operation(s) awaiting Chrome reconciliation.`;
+  }
+  if ($('retryFailedSyncBtn')) {
+    $('retryFailedSyncBtn').disabled = failedCnt === 0;
   }
 
-  renderDockControls();
-  $('settingsModal').showModal();
+  const listEl = $('syncQueueList');
+  if (listEl) {
+    listEl.innerHTML = ops
+      .map((op) => {
+        const badgeCls =
+          op.status === 'review'
+            ? 'badge-error'
+            : op.status === 'failed'
+              ? 'badge-warning'
+              : op.status === 'uncertain'
+                ? 'badge-info'
+                : 'badge-ghost';
+        const target = op.payload?.title || op.payload?.url || (op.payload?.id ? `Chrome #${op.payload.id}` : op.localId || '(unbound)');
+        const owner = op.ownerProfileId || '(unowned)';
+        return `
+          <div class="rounded bg-base-100 border border-base-300 px-2 py-1.5 flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-center gap-1 flex-wrap">
+                <span class="badge ${badgeCls} badge-xs">${esc(op.status)}</span>
+                <code class="text-[10px] font-mono font-semibold">${esc(op.op)}</code>
+                <span class="text-[10px] opacity-60 truncate">owner: ${esc(owner)}</span>
+              </div>
+              <div class="text-[11px] truncate font-medium" title="${esc(target)}">${esc(target)}</div>
+              ${op.lastError ? `<div class="text-[10px] text-error/90 leading-snug">${esc(op.lastError)}</div>` : ''}
+            </div>
+            <button
+              type="button"
+              data-dismiss-sync-id="${op.id}"
+              class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5 text-error shrink-0"
+              ${op.inFlight ? 'disabled' : ''}
+              title="${op.inFlight ? 'Cannot dismiss while actively in flight' : 'Permanently dismiss this queued operation (records an audit log entry)'}"
+            >Dismiss</button>
+          </div>`;
+      })
+      .join('');
+  }
+}
+
+async function refreshSyncQueueInSettings() {
+  const res = await tiny.api.call('listSyncQueue');
+  if (!res) return;
+  const counts = res.counts || {};
+  state.syncQueueItems = Array.isArray(res.ops) ? res.ops : [];
+  state.pendingSyncCount = counts.pending || 0;
+  state.failedSyncCount = counts.failed || 0;
+  state.reviewSyncCount = counts.review || 0;
+  state.uncertainSyncCount = counts.uncertain || 0;
+  state.unresolvedSyncCount = counts.unresolved || 0;
+  renderSyncSafetyUI();
+  renderHeaderAndCounts();
 }
 
 async function refreshAiStatusUI() {
@@ -1268,6 +1430,9 @@ $('navTabs').addEventListener('click', (ev) => {
   if (!btn) return;
   state.view = btn.dataset.view;
   renderAll();
+  if (state.view === 'live') {
+    pollChromeMemory({ force: true }).catch(() => {});
+  }
 });
 
 let semanticSearchTimer = null;
@@ -2335,16 +2500,36 @@ async function handleActionClick(ev) {
 
       case 'close-live-tab':
         await tiny.api.call('closeLiveTab', { tabId: Number(el.dataset.tabId) });
+        schedulePostActionRamRefresh();
         break;
 
       case 'discard-live-tab':
         await tiny.api.call('discardLiveTab', { tabId: Number(el.dataset.tabId) });
         showToast('Tab frozen in Chrome to free RAM');
+        schedulePostActionRamRefresh();
         break;
+
+      case 'freeze-inactive-tabs': {
+        const res = await tiny.api.call('freezeInactiveLiveTabs');
+        if (res?.chromeMemory) updateChromeMemoryState(res.chromeMemory, { renderInPlace: true });
+        if (!res || res.requestedCount === 0) {
+          showToast('No inactive unpinned tabs to discard', 'warning');
+        } else {
+          const skipped = (res.skippedTabs || []).length;
+          const failed = (res.failedTabIds || []).length;
+          const parts = [`Discarded ${res.frozenCount}/${res.requestedCount} tab(s)`];
+          if (skipped > 0) parts.push(`${skipped} skipped`);
+          if (failed > 0) parts.push(`${failed} failed`);
+          showToast(parts.join(' · '), failed > 0 ? 'warning' : 'success');
+          schedulePostActionRamRefresh();
+        }
+        break;
+      }
 
       case 'stash-live-tab':
         await tiny.api.call('stashLiveTab', { tabId: Number(el.dataset.tabId), closeAfter: true });
         showToast('Stashed to Tab Inbox & closed');
+        schedulePostActionRamRefresh();
         break;
 
       case 'open-pick-inbox-folder':
@@ -2453,6 +2638,7 @@ async function handleActionClick(ev) {
         if (skipped > 0) parts.push(`${skipped} skipped`);
         if (failed > 0) parts.push(`${failed} failed`);
         showToast(parts.join(' · '), failed > 0 ? 'warning' : 'success');
+        schedulePostActionRamRefresh();
         break;
       }
 
@@ -3348,9 +3534,7 @@ $('openExtensionFolderBtn')?.addEventListener('click', async () => {
 });
 
 $('footerSyncBadge')?.addEventListener('click', () => {
-  if (state.live?.profileConflict || state.bookmarkQuarantine || state.failedSyncCount > 0) {
-    openSettingsModal();
-  }
+  openSettingsModal();
 });
 
 async function savePrivacyFromSettings() {
@@ -3398,8 +3582,45 @@ $('confirmLargeRemovalBtn')?.addEventListener('click', async () => {
 
 $('retryFailedSyncBtn')?.addEventListener('click', async () => {
   try {
-    await tiny.api.call('retryFailedSyncOps');
-    showToast('Retried queued bookmark operations');
+    const res = await tiny.api.call('retryFailedSyncOps');
+    await refreshSyncQueueInSettings();
+    await refreshBootstrap();
+    if (!res?.ok) {
+      showToast(`Sync retry failed: ${res?.error || 'Check Chrome connection'}`, 'error');
+    } else {
+      showToast(`Retried ${res.retriedCount || 0} failed op(s) · ${res.flushed || 0} synced`, res.failed > 0 ? 'warning' : 'success');
+    }
+  } catch (err) {
+    showToast(String(err?.message || err), 'error');
+  }
+});
+
+$('refreshSyncQueueBtn')?.addEventListener('click', async () => {
+  try {
+    await refreshSyncQueueInSettings();
+    showToast('Sync queue refreshed');
+  } catch (err) {
+    showToast(String(err?.message || err), 'error');
+  }
+});
+
+$('syncQueueList')?.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('[data-dismiss-sync-id]');
+  if (!btn) return;
+  const opId = Number(btn.dataset.dismissSyncId);
+  const op = (state.syncQueueItems || []).find((o) => o.id === opId);
+  if (!op) return;
+  const ok = await uiConfirm({
+    title: `Dismiss "${op.op}"?`,
+    detail: `Removes this ${op.status} operation from the sync queue without sending it to Chrome. An audit entry will be saved in SQLite.`,
+    okLabel: 'Dismiss Operation',
+    variant: 'warning',
+  });
+  if (!ok) return;
+  try {
+    await tiny.api.call('dismissSyncOp', { id: opId, reason: `User dismissed ${op.status} ${op.op} in Settings` });
+    showToast('Dismissed queued sync operation');
+    await refreshSyncQueueInSettings();
     await refreshBootstrap();
   } catch (err) {
     showToast(String(err?.message || err), 'error');
@@ -3421,6 +3642,7 @@ async function enforceWindowMinSize() {
 
 // Boot
 enforceWindowMinSize();
+startChromeMemoryPoller();
 refreshBootstrap().catch((err) => {
   showToast(`Boot error: ${err?.message || err}`, 'error');
 });

@@ -419,9 +419,16 @@
           <button id="confirmLargeRemovalBtn" type="button" class="btn btn-warning btn-xs" title="Allow the incoming Chrome bookmark tree to prune missing mirrored bookmarks">Confirm &amp; Sync Tree</button>
         </div>
         <div id="failedSyncOpsRow" class="hidden space-y-1.5">
-          <div class="font-semibold text-error">Bookmark Sync Conflicts / Failures</div>
+          <div class="flex items-center justify-between gap-2">
+            <div class="font-semibold text-error">Bookmark Sync Queue &amp; Review</div>
+            <div id="syncQueueBadges" class="flex items-center gap-1 flex-wrap"></div>
+          </div>
           <div id="failedSyncOpsDetail" class="text-[11px] opacity-80"></div>
-          <button id="retryFailedSyncBtn" type="button" class="btn btn-outline btn-xs" title="Retry queued bookmark operations that failed">Retry Failed Sync Ops</button>
+          <div id="syncQueueList" class="space-y-1 max-h-40 overflow-y-auto"></div>
+          <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
+            <button id="retryFailedSyncBtn" type="button" class="btn btn-outline btn-xs" title="Retry only failed bookmark operations (never promotes uncertain or review rows)">Retry Failed</button>
+            <button id="refreshSyncQueueBtn" type="button" class="btn btn-ghost btn-xs" title="Reload the current bookmark sync queue from SQLite">↻ Refresh</button>
+          </div>
         </div>
       </div>
 
