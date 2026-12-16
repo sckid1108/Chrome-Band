@@ -1,0 +1,21 @@
+{
+  "name": "chrome-band-workspace",
+  "version": "0.8.0",
+  "private": true,
+  "description": "Chrome-Band portable desktop app (TinyJS) + Chrome MV3 extension",
+  "scripts": {
+    "css:app": "tailwindcss -i ./app/src/frontend/input.css -o ./app/src/frontend/styles.css --minify",
+    "css:app:watch": "tailwindcss -i ./app/src/frontend/input.css -o ./app/src/frontend/styles.css --watch",
+    "css:ext": "tailwindcss -i ./extension/popup.input.css -o ./extension/popup.css --minify",
+    "css:all": "pnpm run css:app && pnpm run css:ext",
+    "build:app": "pwsh -NoProfile -File scripts/build.ps1 -Mode dev",
+    "build:release": "pwsh -NoProfile -File scripts/build.ps1 -Mode release",
+    "test": "node scripts/test-review-fixes.mjs"
+  },
+  "devDependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@tailwindcss/cli": "^4.1.0",
+    "daisyui": "^5.0.0",
+    "tailwindcss": "^4.1.0"
+  }
+}

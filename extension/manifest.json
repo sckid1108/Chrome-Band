@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "Chrome-Band",
+  "version": "0.8.0",
+  "description": "Offload tabs, CRUD/sync bookmarks, save sessions, local AI summaries, & link portable Chrome-Band desktop app",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Chrome-Band — Stash Tab & Sessions",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "bookmarks",
+    "storage",
+    "alarms",
+    "activeTab",
+    "scripting",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "commands": {
+    "stash-active-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Stash current tab to Chrome-Band and close it"
+    }
+  }
+}

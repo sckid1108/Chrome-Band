@@ -1,0 +1,1429 @@
+// Chrome-Band MV3 Service Worker
+// Bridges Chrome Tabs, Tab Groups, and Bookmarks with the local TinyJS desktop app over 127.0.0.1.
+
+const DEFAULT_PORT = 47821;
+const KEEPALIVE_ALARM = 'chromeband-keepalive';
+const RECOVERY_ALARM = 'chromeband-auto-recovery';
+
+let ws = null;
+let connected = false;
+let reconnectTimer = null;
+let heartbeatTimer = null;
+let snapshotTimer = null;
+let bookmarkNotifyTimer = null;
+let activeBookmarkRpcDepth = 0;
+let bookmarkDirtyDuringRpc = false;
+const ownMutatedBookmarkIds = new Set();
+const restoreOperations = new Map();
+let lastAutoConnectAttempt = 0;
+
+function isStorableUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'about:blank' ||
+    lower === 'about:newtab' ||
+    lower === 'chrome://newtab/' ||
+    lower === 'chrome://newtab' ||
+    lower === 'edge://newtab/' ||
+    lower === 'edge://newtab'
+  ) {
+    return false;
+  }
+  try {
+    const u = new URL(trimmed);
+    return !!u.protocol;
+  } catch {
+    return false;
+  }
+}
+
+function generateOpId(prefix = 'op') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function getOrCreateProfileId() {
+  const stored = await chrome.storage.local.get({ cb_profile_id: '' });
+  if (stored.cb_profile_id) return String(stored.cb_profile_id);
+  const pid = generateOpId('prof');
+  await chrome.storage.local.set({ cb_profile_id: pid });
+  return pid;
+}
+
+const debugState = {
+  phase: 'init',
+  lastError: '',
+  lastCloseCode: null,
+  lastCloseReason: '',
+  lastAttemptAt: null,
+  lastConnectedAt: null,
+  reconnectAttempts: 0,
+  healthProbe: null,
+  authProbe: null,
+  logs: [],
+};
+
+function addDebugLog(level, message) {
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 8);
+  debugState.logs.push({ ts, level, message: String(message) });
+  if (debugState.logs.length > 20) {
+    debugState.logs.shift();
+  }
+}
+
+function maskToken(token) {
+  if (!token) return '(none)';
+  if (token.length <= 10) return `${token.slice(0, 2)}…(${token.length} chars)`;
+  return `${token.slice(0, 6)}…${token.slice(-4)} (${token.length} chars)`;
+}
+
+function wsReadyStateName(socket) {
+  if (!socket) return 'NONE';
+  return ['CONNECTING (0)', 'OPEN (1)', 'CLOSING (2)', 'CLOSED (3)'][socket.readyState] || String(socket.readyState);
+}
+
+function ensureConnectedSoon() {
+  if (connected) return;
+  const now = Date.now();
+  if (now - lastAutoConnectAttempt < 3000) return;
+  lastAutoConnectAttempt = now;
+  connect(false).catch(() => {});
+}
+
+async function getConfig() {
+  const stored = await chrome.storage.local.get({ port: DEFAULT_PORT, token: '' });
+  return {
+    port: Number(stored.port) || DEFAULT_PORT,
+    token: String(stored.token || '').trim(),
+  };
+}
+
+function updateBadge(isConnected, reason = '', isError = false) {
+  chrome.action.setBadgeText({ text: isConnected ? '' : '!' }).catch(() => {});
+  if (chrome.action.setBadgeTextColor) {
+    chrome.action.setBadgeTextColor({ color: '#ffffff' }).catch(() => {});
+  }
+  if (!isConnected) {
+    chrome.action.setBadgeBackgroundColor({ color: isError ? '#dc2626' : '#d97706' }).catch(() => {});
+    chrome.action.setTitle({
+      title: `Chrome-Band — Disconnected${reason ? `: ${reason}` : ''}`,
+    }).catch(() => {});
+  } else {
+    chrome.action.setTitle({
+      title: 'Chrome-Band — Connected',
+    }).catch(() => {});
+  }
+}
+
+async function runConnectionProbe(port, token) {
+  let healthProbe = { ok: false, status: null, detail: 'Not checked' };
+  let authProbe = { ok: false, status: null, detail: 'Skipped' };
+
+  try {
+    const hRes = await fetch(`http://127.0.0.1:${port}/health`, { cache: 'no-store' });
+    const hJson = await hRes.json().catch(() => null);
+    healthProbe = {
+      ok: hRes.ok && !!hJson?.ok,
+      status: hRes.status,
+      detail: hRes.ok ? `${hJson?.app || 'Server'} v${hJson?.version || '?'} reachable` : `HTTP ${hRes.status}`,
+    };
+  } catch (err) {
+    healthProbe = {
+      ok: false,
+      status: null,
+      detail: `Unreachable on 127.0.0.1:${port} (${err?.message || err}) — is Chrome-Band running?`,
+    };
+  }
+
+  if (healthProbe.ok) {
+    if (!token) {
+      authProbe = { ok: false, status: null, detail: 'No pairing token saved in extension' };
+    } else {
+      try {
+        const aRes = await fetch(`http://127.0.0.1:${port}/api/ping`, {
+          headers: { 'X-Chrome-Band-Token': token },
+          cache: 'no-store',
+        });
+        const aJson = await aRes.json().catch(() => ({}));
+        authProbe = {
+          ok: aRes.ok && !!aJson?.paired,
+          status: aRes.status,
+          detail: aRes.ok ? 'Token accepted' : (aJson?.error || `HTTP ${aRes.status} — token mismatch`),
+        };
+      } catch (err) {
+        authProbe = { ok: false, status: null, detail: String(err?.message || err) };
+      }
+    }
+  }
+
+  debugState.healthProbe = healthProbe;
+  debugState.authProbe = authProbe;
+
+  if (!healthProbe.ok) {
+    debugState.lastError = healthProbe.detail;
+  } else if (!authProbe.ok) {
+    debugState.lastError = authProbe.detail;
+  }
+
+  return { healthProbe, authProbe };
+}
+
+function getDebugSnapshot(cfg) {
+  return {
+    phase: debugState.phase,
+    connected,
+    endpoint: `ws://127.0.0.1:${cfg.port}/ws`,
+    port: cfg.port,
+    tokenPreview: maskToken(cfg.token),
+    wsReadyState: wsReadyStateName(ws),
+    lastError: debugState.lastError,
+    lastCloseCode: debugState.lastCloseCode,
+    lastCloseReason: debugState.lastCloseReason,
+    lastAttemptAt: debugState.lastAttemptAt,
+    lastConnectedAt: debugState.lastConnectedAt,
+    reconnectAttempts: debugState.reconnectAttempts,
+    healthProbe: debugState.healthProbe,
+    authProbe: debugState.authProbe,
+    extensionVersion: chrome.runtime.getManifest().version,
+    logs: [...debugState.logs],
+  };
+}
+
+function sendJson(obj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(JSON.stringify(obj));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  // Active WebSocket traffic every 5s keeps Chrome MV3 service workers alive indefinitely
+  // (well under Chrome's 30s idle suspension timer) with negligible overhead.
+  heartbeatTimer = setInterval(() => {
+    if (connected && ws && ws.readyState === WebSocket.OPEN) {
+      sendJson({ type: 'ping', t: Date.now() });
+    }
+  }, 5000);
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+async function connect(force = false) {
+  const { port, token } = await getConfig();
+  debugState.lastAttemptAt = Date.now();
+
+  if (!token) {
+    stopHeartbeat();
+    connected = false;
+    debugState.phase = 'unpaired';
+    debugState.lastError = 'No pairing token saved. Copy token from Chrome-Band Settings.';
+    addDebugLog('warn', 'Cannot connect: no pairing token saved');
+    updateBadge(false, 'No pairing token saved', false);
+    return false;
+  }
+
+  if (ws && !force && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return true;
+  }
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  const prev = ws;
+  ws = null;
+  if (prev) {
+    try {
+      prev.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  debugState.phase = 'connecting';
+  debugState.reconnectAttempts++;
+  addDebugLog('info', `Connecting to ws://127.0.0.1:${port}/ws (attempt #${debugState.reconnectAttempts})`);
+
+  const wsUrl = `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`;
+  let socket;
+  try {
+    socket = new WebSocket(wsUrl);
+  } catch (err) {
+    connected = false;
+    debugState.phase = 'error';
+    debugState.lastError = `WebSocket init failed: ${err?.message || err}`;
+    addDebugLog('error', debugState.lastError);
+    updateBadge(false, debugState.lastError, true);
+    scheduleReconnect();
+    return false;
+  }
+
+  ws = socket;
+
+  socket.addEventListener('open', async () => {
+    if (ws !== socket) {
+      try { socket.close(); } catch {}
+      return;
+    }
+    connected = true;
+    debugState.phase = 'connected';
+    debugState.lastError = '';
+    debugState.lastCloseCode = null;
+    debugState.lastCloseReason = '';
+    debugState.lastConnectedAt = Date.now();
+    debugState.reconnectAttempts = 0;
+    addDebugLog('ok', `Connected to 127.0.0.1:${port}`);
+    updateBadge(true);
+    startHeartbeat();
+    const profileId = await getOrCreateProfileId();
+    sendJson({ type: 'hello', version: chrome.runtime.getManifest().version, profileId });
+    await pushTabsSnapshot();
+    // Note (R04): Do NOT push unsolicited bookmarks.tree on open — desktop runs serialized
+    // flushBookmarkSyncQueue() -> requestBookmarkSync() on hello so startup never races offline replay.
+  });
+
+  socket.addEventListener('message', async (ev) => {
+    if (ws !== socket) return;
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg?.type === 'ping') {
+      sendJson({ type: 'pong', t: Date.now() });
+      return;
+    }
+    if (msg?.type === 'pong') {
+      return;
+    }
+    if (msg?.type === 'error') {
+      debugState.lastError = msg.message || msg.code || 'Bridge rejected connection';
+      addDebugLog('error', debugState.lastError);
+      updateBadge(false, debugState.lastError, true);
+      return;
+    }
+    if (msg?.type === 'rpc.call') {
+      await handleRpcCall(msg);
+    }
+  });
+
+  socket.addEventListener('close', (ev) => {
+    if (ws !== socket) return; // Ignore stale socket close events!
+    connected = false;
+    ws = null;
+    stopHeartbeat();
+    debugState.phase = 'disconnected';
+    debugState.lastCloseCode = ev?.code ?? null;
+    debugState.lastCloseReason = ev?.reason || '';
+    const closeMsg = `WebSocket closed (code ${ev?.code ?? '?'}${ev?.reason ? `: ${ev.reason}` : ''})`;
+    if (!debugState.lastError) debugState.lastError = closeMsg;
+    addDebugLog('warn', closeMsg);
+    updateBadge(false, closeMsg, true);
+    runConnectionProbe(port, token).catch(() => {});
+    scheduleReconnect();
+  });
+
+  socket.addEventListener('error', () => {
+    if (ws !== socket) return;
+    connected = false;
+    debugState.phase = 'error';
+    addDebugLog('error', `WebSocket transport error on 127.0.0.1:${port}`);
+    updateBadge(false, `Connection error on 127.0.0.1:${port}`, true);
+  });
+
+  return true;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect(false).catch(() => {});
+  }, 4000);
+}
+
+async function collectChromeTabState() {
+  const [windows, tabs, groups] = await Promise.all([
+    chrome.windows.getAll({ populate: false }),
+    chrome.tabs.query({}),
+    chrome.tabGroups ? chrome.tabGroups.query({}) : Promise.resolve([]),
+  ]);
+
+  return {
+    windows: windows.map((w) => ({
+      id: w.id,
+      focused: w.focused,
+      incognito: w.incognito,
+      type: w.type,
+    })),
+    groups: groups.map((g) => ({
+      id: g.id,
+      windowId: g.windowId,
+      title: g.title || '',
+      color: g.color || 'grey',
+      collapsed: !!g.collapsed,
+    })),
+    tabs: tabs.map((t) => ({
+      id: t.id,
+      windowId: t.windowId,
+      index: t.index,
+      title: t.title || t.url || 'Untitled',
+      url: t.url || t.pendingUrl || '',
+      favIconUrl: t.favIconUrl || '',
+      active: !!t.active,
+      pinned: !!t.pinned,
+      discarded: !!t.discarded,
+      audible: !!t.audible,
+      lastAccessed: t.lastAccessed || null,
+      groupId: t.groupId ?? -1,
+    })),
+  };
+}
+
+async function pushTabsSnapshot() {
+  if (!connected) return;
+  const state = await collectChromeTabState();
+  sendJson({ type: 'tabs.snapshot', ...state });
+}
+
+function scheduleTabsSnapshot() {
+  ensureConnectedSoon();
+  if (snapshotTimer) clearTimeout(snapshotTimer);
+  snapshotTimer = setTimeout(() => {
+    snapshotTimer = null;
+    pushTabsSnapshot().catch(() => {});
+  }, 220);
+}
+
+async function pushAutoRecoverySnapshot(label = 'Chrome Auto Snapshot') {
+  if (!connected) return;
+  const state = await collectChromeTabState();
+  const groupMap = new Map(state.groups.map((g) => [g.id, g]));
+  const tabs = state.tabs
+    .filter((t) => isStorableUrl(t.url))
+    .map((t) => {
+      const grp = t.groupId >= 0 ? groupMap.get(t.groupId) : null;
+      return {
+        windowKey: `win_${t.windowId}`,
+        groupKey: t.groupId >= 0 ? `grp_${t.windowId}_${t.groupId}` : '',
+        groupTitle: grp?.title || '',
+        groupColor: grp?.color || '',
+        index: t.index,
+        url: t.url,
+        title: t.title,
+        favIconUrl: t.favIconUrl,
+        pinned: t.pinned,
+      };
+    });
+  if (tabs.length === 0) return;
+  sendJson({ type: 'tabs.autoRecovery', name: label, tabs });
+}
+
+async function pushBookmarkTree() {
+  if (!connected) return;
+  const tree = await chrome.bookmarks.getTree();
+  sendJson({ type: 'bookmarks.tree', tree });
+}
+
+// R04: Track exact in-flight desktop mutations instead of a blanket 250ms suppression timer,
+// so unrelated Chrome bookmark edits during a mutation are never silently dropped!
+function handleChromeBookmarkEvent(changedId = null) {
+  const cid = changedId != null ? String(changedId) : null;
+  if (activeBookmarkRpcDepth > 0) {
+    if (!cid || !ownMutatedBookmarkIds.has(cid)) {
+      bookmarkDirtyDuringRpc = true;
+    }
+    return;
+  }
+  if (cid && ownMutatedBookmarkIds.has(cid)) {
+    ownMutatedBookmarkIds.delete(cid);
+    return;
+  }
+  scheduleBookmarkChanged();
+}
+
+function scheduleBookmarkChanged() {
+  if (bookmarkNotifyTimer) clearTimeout(bookmarkNotifyTimer);
+  bookmarkNotifyTimer = setTimeout(() => {
+    bookmarkNotifyTimer = null;
+    pushBookmarkTree().catch(() => {});
+  }, 180);
+}
+
+async function withBookmarkRpcTracking(targetId, fn) {
+  activeBookmarkRpcDepth++;
+  if (targetId != null) ownMutatedBookmarkIds.add(String(targetId));
+  try {
+    const res = await fn();
+    if (res?.id != null) {
+      ownMutatedBookmarkIds.add(String(res.id));
+      setTimeout(() => ownMutatedBookmarkIds.delete(String(res.id)), 400);
+    }
+    return res;
+  } finally {
+    if (targetId != null) {
+      setTimeout(() => ownMutatedBookmarkIds.delete(String(targetId)), 400);
+    }
+    activeBookmarkRpcDepth = Math.max(0, activeBookmarkRpcDepth - 1);
+    if (activeBookmarkRpcDepth === 0 && bookmarkDirtyDuringRpc) {
+      bookmarkDirtyDuringRpc = false;
+      scheduleBookmarkChanged();
+    }
+  }
+}
+
+async function captureSelectionFromTab(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const sel = window.getSelection ? window.getSelection().toString().trim() : '';
+        return sel.slice(0, 1000);
+      },
+    });
+    return results?.[0]?.result || '';
+  } catch {
+    return '';
+  }
+}
+
+async function extractPageTextFromTab(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const root = document.querySelector('article, main, [role="main"]') || document.body;
+        if (!root) return '';
+        const clone = root.cloneNode(true);
+        for (const el of clone.querySelectorAll('script, style, noscript, nav, footer, aside, iframe, svg')) {
+          el.remove();
+        }
+        const text = (clone.innerText || clone.textContent || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+        return text.slice(0, 14000);
+      },
+    });
+    return results?.[0]?.result || '';
+  } catch {
+    return '';
+  }
+}
+
+let offscreenIdleTimer = null;
+
+function scheduleOffscreenIdleClose() {
+  if (offscreenIdleTimer) clearTimeout(offscreenIdleTimer);
+  offscreenIdleTimer = setTimeout(() => {
+    offscreenIdleTimer = null;
+    if (chrome.offscreen?.closeDocument) {
+      chrome.offscreen.closeDocument().catch(() => {});
+    }
+  }, 60000);
+}
+
+async function ensureOffscreenDocument() {
+  if (!chrome.offscreen?.createDocument) {
+    throw new Error('Chrome offscreen API unavailable (reload the Chrome-Band extension in chrome://extensions).');
+  }
+  const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+  if (chrome.runtime.getContexts) {
+    const existing = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl],
+    });
+    if (existing.length > 0) return;
+  }
+  try {
+    await chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['DOM_PARSER'],
+      justification: 'Run Chrome Built-in Summarizer API (Gemini Nano) locally for Chrome-Band.',
+    });
+  } catch (err) {
+    if (!String(err?.message || err).includes('Only a single offscreen document')) {
+      throw err;
+    }
+  }
+}
+
+async function callOffscreen(type, payload = {}) {
+  await ensureOffscreenDocument();
+  scheduleOffscreenIdleClose();
+  const res = await chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type,
+    ...payload,
+  });
+  if (!res?.ok) {
+    throw new Error(res?.error || 'Offscreen AI worker returned no response');
+  }
+  return res;
+}
+
+// R01: Always use authenticated HTTP POST with an idempotent opId and wait for DB commit receipt
+// before ever closing tabs in Chrome!
+async function commitStashViaHttp(payload) {
+  const { port, token } = await getConfig();
+  if (!token) throw new Error('Not paired with Chrome-Band');
+  const opId = payload.opId || generateOpId('stash');
+  const res = await fetch(`http://127.0.0.1:${port}/api/stash`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Chrome-Band-Token': token,
+    },
+    body: JSON.stringify({ ...payload, opId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok || !data.committed || !data.count) {
+    throw new Error(data.error || `Stash commit failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+async function commitSessionViaHttp(payload) {
+  const { port, token } = await getConfig();
+  if (!token) throw new Error('Not paired with Chrome-Band');
+  const opId = payload.opId || generateOpId('sess');
+  const res = await fetch(`http://127.0.0.1:${port}/api/session`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Chrome-Band-Token': token,
+    },
+    body: JSON.stringify({ ...payload, opId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok || !data.committed || !data.sessionId) {
+    throw new Error(data.error || `Session commit failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+// R05: Re-read each tab in Chrome before removing; skip navigated, pinned, active, or audible tabs as configured!
+async function safeCloseVerifiedTabs(expectedTabs = []) {
+  const closedTabIds = [];
+  const skippedTabs = [];
+  const failedTabIds = [];
+
+  for (const exp of expectedTabs) {
+    const tabId = Number(exp?.id);
+    if (!Number.isFinite(tabId)) continue;
+    let live = null;
+    try {
+      live = await chrome.tabs.get(tabId);
+    } catch {
+      skippedTabs.push({ id: tabId, reason: 'already-closed' });
+      continue;
+    }
+    if (!live) {
+      skippedTabs.push({ id: tabId, reason: 'already-closed' });
+      continue;
+    }
+    if (exp.skipPinned !== false && live.pinned) {
+      skippedTabs.push({ id: tabId, reason: 'pinned' });
+      continue;
+    }
+    if (exp.skipActive && live.active) {
+      skippedTabs.push({ id: tabId, reason: 'active' });
+      continue;
+    }
+    if (exp.skipAudible && live.audible) {
+      skippedTabs.push({ id: tabId, reason: 'audible' });
+      continue;
+    }
+    const currentUrl = String(live.url || live.pendingUrl || '').trim();
+    if (exp.url && currentUrl !== String(exp.url).trim()) {
+      skippedTabs.push({ id: tabId, reason: 'navigated' });
+      continue;
+    }
+    try {
+      await chrome.tabs.remove(tabId);
+      closedTabIds.push(tabId);
+    } catch {
+      failedTabIds.push(tabId);
+    }
+  }
+
+  return {
+    closed: closedTabIds.length,
+    closedTabIds,
+    skippedTabs,
+    failedTabIds,
+  };
+}
+
+async function handleRpcCall({ id, action, payload }) {
+  try {
+    let result = null;
+    switch (action) {
+      case 'tabs.requestSnapshot': {
+        await pushTabsSnapshot();
+        result = { ok: true };
+        break;
+      }
+      case 'tabs.focus': {
+        if (payload.windowId != null) {
+          await chrome.windows.update(payload.windowId, { focused: true }).catch(() => {});
+        }
+        await chrome.tabs.update(payload.tabId, { active: true });
+        result = { ok: true };
+        break;
+      }
+      case 'tabs.close': {
+        if (Array.isArray(payload.expectedTabs)) {
+          result = await safeCloseVerifiedTabs(payload.expectedTabs);
+        } else {
+          const ids = Array.isArray(payload.tabIds) ? payload.tabIds : [payload.tabId];
+          const closedTabIds = [];
+          const failedTabIds = [];
+          for (const tid of ids) {
+            try {
+              await chrome.tabs.remove(tid);
+              closedTabIds.push(tid);
+            } catch {
+              failedTabIds.push(tid);
+            }
+          }
+          result = { closed: closedTabIds.length, closedTabIds, skippedTabs: [], failedTabIds };
+        }
+        break;
+      }
+      case 'tabs.discard': {
+        const ids = Array.isArray(payload.tabIds) ? payload.tabIds : [payload.tabId];
+        const discarded = [];
+        for (const tabId of ids) {
+          try {
+            const t = await chrome.tabs.discard(tabId);
+            if (t) discarded.push(t.id);
+          } catch {
+            // Active or non-discardable tab
+          }
+        }
+        scheduleTabsSnapshot();
+        result = { discarded };
+        break;
+      }
+      case 'tabs.open': {
+        const created = await chrome.tabs.create({ url: payload.url, active: payload.active !== false });
+        result = { id: created.id, windowId: created.windowId };
+        break;
+      }
+      case 'sessions.restore': {
+        const tabs = Array.isArray(payload.tabs) ? payload.tabs : [];
+        const opId = String(payload.operationId || generateOpId('rst'));
+        if (tabs.length === 0) {
+          result = { operationId: opId, requested: 0, opened: 0, restored: 0, skipped: 0, failed: 0, failures: [] };
+          break;
+        }
+
+        // Track progress per operationId so retries resume ONLY missing entries (R10)
+        let opState = restoreOperations.get(opId);
+        if (!opState) {
+          opState = { completedIndices: new Set(), windowIdByKey: new Map(), createdAt: Date.now() };
+          restoreOperations.set(opId, opState);
+          if (restoreOperations.size > 20) {
+            const oldest = restoreOperations.keys().next().value;
+            restoreOperations.delete(oldest);
+          }
+        }
+
+        // Group indexed tabs by window_key
+        const byWindow = new Map();
+        tabs.forEach((t, globalIdx) => {
+          const wk = t.window_key || t.windowKey || 'win_0';
+          if (!byWindow.has(wk)) byWindow.set(wk, []);
+          byWindow.get(wk).push({ meta: t, globalIdx });
+        });
+
+        let opened = 0;
+        let skipped = 0;
+        let failed = 0;
+        const failures = [];
+
+        for (const [wk, winEntries] of byWindow.entries()) {
+          let targetWindowId = opState.windowIdByKey.get(wk) || null;
+          const createdTabs = [];
+
+          for (const entry of winEntries) {
+            if (opState.completedIndices.has(entry.globalIdx)) {
+              skipped++;
+              continue;
+            }
+            const item = entry.meta;
+            try {
+              let tabObj = null;
+              if (payload.openInNewWindow !== false && targetWindowId == null) {
+                const win = await chrome.windows.create({ url: item.url, focused: true });
+                targetWindowId = win.id;
+                opState.windowIdByKey.set(wk, targetWindowId);
+                tabObj = win.tabs?.[0] || null;
+                if (tabObj && item.pinned) {
+                  await chrome.tabs.update(tabObj.id, { pinned: true }).catch(() => {});
+                }
+              } else {
+                tabObj = await chrome.tabs.create({
+                  windowId: targetWindowId ?? undefined,
+                  url: item.url,
+                  pinned: !!item.pinned,
+                  active: false,
+                });
+                if (targetWindowId == null && tabObj?.windowId != null) {
+                  targetWindowId = tabObj.windowId;
+                  opState.windowIdByKey.set(wk, targetWindowId);
+                }
+              }
+              if (tabObj) {
+                opState.completedIndices.add(entry.globalIdx);
+                createdTabs.push({ tab: tabObj, meta: item });
+                opened++;
+              } else {
+                failed++;
+                failures.push({ url: item.url, error: 'Chrome did not return created tab' });
+              }
+            } catch (err) {
+              failed++;
+              failures.push({ url: item.url, error: String(err?.message || err) });
+            }
+          }
+
+          // Reconstruct Chrome Tab Groups using persisted group_key (preserving distinct unnamed same-color groups — R11)
+          if (chrome.tabs.group && chrome.tabGroups && createdTabs.length > 0) {
+            const groupBuckets = new Map();
+            for (const entry of createdTabs) {
+              const gKey = entry.meta.group_key || entry.meta.groupKey || '';
+              const gTitle = entry.meta.group_title || entry.meta.groupTitle || '';
+              const gColor = entry.meta.group_color || entry.meta.groupColor || '';
+              if (!gKey && !gTitle && !gColor) continue;
+              const bucketKey = gKey || `${gTitle}::${gColor}`;
+              if (!groupBuckets.has(bucketKey)) groupBuckets.set(bucketKey, { title: gTitle, color: gColor, tabIds: [] });
+              groupBuckets.get(bucketKey).tabIds.push(entry.tab.id);
+            }
+            for (const bucket of groupBuckets.values()) {
+              try {
+                const gid = await chrome.tabs.group({
+                  tabIds: bucket.tabIds,
+                  createProperties: targetWindowId ? { windowId: targetWindowId } : undefined,
+                });
+                await chrome.tabGroups.update(gid, {
+                  title: bucket.title,
+                  color: bucket.color || 'grey',
+                });
+              } catch {
+                // ignore grouping failure on pinned tabs
+              }
+            }
+          }
+        }
+        result = {
+          operationId: opId,
+          requested: tabs.length,
+          opened,
+          restored: opened,
+          skipped,
+          failed,
+          failures,
+        };
+        break;
+      }
+      case 'bookmarks.getTree': {
+        result = await chrome.bookmarks.getTree();
+        break;
+      }
+      case 'bookmarks.create': {
+        result = await withBookmarkRpcTracking(null, () => {
+          const createArgs = {
+            parentId: payload.parentId || '1',
+            title: payload.title || '',
+          };
+          if (payload.url) createArgs.url = payload.url;
+          return chrome.bookmarks.create(createArgs);
+        });
+        break;
+      }
+      case 'bookmarks.update': {
+        result = await withBookmarkRpcTracking(payload.id, () => {
+          const changes = {};
+          if (payload.title !== undefined) changes.title = payload.title;
+          if (payload.url !== undefined) changes.url = payload.url;
+          return chrome.bookmarks.update(String(payload.id), changes);
+        });
+        break;
+      }
+      case 'bookmarks.move': {
+        result = await withBookmarkRpcTracking(payload.id, async () => {
+          const movingId = String(payload.id);
+          let dest = { parentId: String(payload.parentId || '1') };
+
+          if (payload.beforeChromeId || payload.afterChromeId) {
+            const refId = String(payload.beforeChromeId || payload.afterChromeId);
+            const [refNode] = await chrome.bookmarks.get(refId).catch(() => []);
+            const [movingNode] = await chrome.bookmarks.get(movingId).catch(() => []);
+            if (refNode) {
+              dest.parentId = String(refNode.parentId || dest.parentId);
+              let targetIndex = refNode.index + (payload.afterChromeId ? 1 : 0);
+              if (movingNode && String(movingNode.parentId) === dest.parentId && movingNode.index < targetIndex) {
+                targetIndex = Math.max(0, targetIndex - 1);
+              }
+              dest.index = targetIndex;
+            }
+          } else if (typeof payload.index === 'number') {
+            dest.index = payload.index;
+          }
+
+          return chrome.bookmarks.move(movingId, dest);
+        });
+        break;
+      }
+      case 'bookmarks.remove': {
+        await withBookmarkRpcTracking(payload.id, () => chrome.bookmarks.remove(String(payload.id)));
+        result = { removed: true };
+        break;
+      }
+      case 'bookmarks.removeTree': {
+        await withBookmarkRpcTracking(payload.id, () => chrome.bookmarks.removeTree(String(payload.id)));
+        result = { removed: true };
+        break;
+      }
+      case 'scanner.fetchPage': {
+        const targetUrl = String(payload.url || '');
+        const selector = String(payload.cssSelector || '').trim();
+        let text = '';
+        let via = 'fetch';
+
+        // Prefer live DOM of an already-open matching tab (handles SPAs + auth-walled pages!)
+        if (payload.useOpenTab && targetUrl) {
+          const allTabs = await chrome.tabs.query({});
+          const match = allTabs.find((t) => t.url && t.url.split('#')[0] === targetUrl.split('#')[0]);
+          if (match?.id) {
+            try {
+              const resArr = await chrome.scripting.executeScript({
+                target: { tabId: match.id },
+                args: [selector],
+                func: (sel) => {
+                  const root = sel
+                    ? document.querySelector(sel)
+                    : (document.querySelector('article, main, [role="main"]') || document.body);
+                  if (!root) return '';
+                  const clone = root.cloneNode(true);
+                  for (const n of clone.querySelectorAll('script, style, noscript, nav, footer, aside, iframe, svg')) {
+                    n.remove();
+                  }
+                  return (clone.innerText || clone.textContent || '')
+                    .replace(/[ \t]+/g, ' ')
+                    .replace(/\n{3,}/g, '\n\n')
+                    .trim()
+                    .slice(0, 16000);
+                },
+              });
+              const liveText = resArr?.[0]?.result || '';
+              if (liveText) {
+                text = liveText;
+                via = 'open-tab';
+              }
+            } catch {
+              // Fall back to extension fetch
+            }
+          }
+        }
+
+        if (!text && payload.onlyOpenTab) {
+          result = { ok: false, status: 404, text: '', via: 'none' };
+          break;
+        }
+
+        if (!text && targetUrl) {
+          const r = await fetch(targetUrl, { credentials: 'include' });
+          const html = await r.text();
+          text = html
+            .replace(/<!--[\s\S]*?-->/g, ' ')
+            .replace(/<(script|style|noscript|svg|head|nav|footer|aside|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, ' ')
+            .replace(/<\/(?:p|div|li|tr|h[1-6]|section|blockquote)>/gi, '\n')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/&#39;|&apos;/gi, "'")
+            .replace(/[ \t]+/g, ' ')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim()
+            .slice(0, 16000);
+          result = { ok: r.ok, status: r.status, text, via };
+          break;
+        }
+
+        result = { ok: !!text, status: 200, text, via };
+        break;
+      }
+      case 'scanner.startElementPicker': {
+        const targetUrl = String(payload.url || '').trim();
+        let tab = null;
+        if (targetUrl) {
+          const allTabs = await chrome.tabs.query({});
+          tab = allTabs.find((t) => t.url && t.url.split('#')[0] === targetUrl.split('#')[0]) || null;
+          if (!tab) {
+            tab = await chrome.tabs.create({ url: targetUrl, active: true });
+            // Wait briefly for initial load
+            await new Promise((r) => setTimeout(r, 1400));
+          } else {
+            await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+            await chrome.tabs.update(tab.id, { active: true });
+          }
+        } else {
+          const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+          tab = active || null;
+        }
+        if (!tab?.id) throw new Error('No Chrome tab available for element picker');
+
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => {
+            if (window.__chromeBandPickerCleanup) window.__chromeBandPickerCleanup();
+
+            const banner = document.createElement('div');
+            banner.id = '__cb_picker_banner';
+            Object.assign(banner.style, {
+              position: 'fixed',
+              top: '12px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: '2147483647',
+              background: '#1d4ed8',
+              color: '#ffffff',
+              padding: '8px 14px',
+              borderRadius: '10px',
+              fontFamily: 'system-ui, -apple-system, sans-serif',
+              fontSize: '12px',
+              fontWeight: '600',
+              boxShadow: '0 10px 25px rgba(0,0,0,0.35)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              pointerEvents: 'none',
+            });
+            banner.innerHTML = '<span>🎯 Chrome-Band Picker — Click any element to watch (Esc to cancel)</span><code id="__cb_picker_sel" style="background:rgba(0,0,0,0.28);padding:2px 6px;border-radius:4px;font-weight:400">hover…</code>';
+            document.documentElement.appendChild(banner);
+
+            const highlight = document.createElement('div');
+            highlight.id = '__cb_picker_box';
+            Object.assign(highlight.style, {
+              position: 'fixed',
+              zIndex: '2147483646',
+              pointerEvents: 'none',
+              border: '2px solid #2563eb',
+              background: 'rgba(37,99,235,0.14)',
+              borderRadius: '4px',
+              transition: 'all 50ms ease',
+            });
+            document.documentElement.appendChild(highlight);
+
+            function computeSelector(el) {
+              if (!el || el.nodeType !== 1) return '';
+              if (el.id && /^[a-zA-Z][\w-]*$/.test(el.id)) return `#${el.id}`;
+              const dtid = el.getAttribute('data-testid');
+              if (dtid) return `[data-testid="${dtid.replace(/"/g, '\\"')}"]`;
+              const parts = [];
+              let cur = el;
+              for (let depth = 0; cur && cur.nodeType === 1 && depth < 4; depth++) {
+                let part = cur.tagName.toLowerCase();
+                if (cur.id && /^[a-zA-Z][\w-]*$/.test(cur.id)) {
+                  parts.unshift(`#${cur.id}`);
+                  break;
+                }
+                const cls = Array.from(cur.classList || [])
+                  .filter((c) => c.length < 32 && /^[a-zA-Z_-][\w-]*$/.test(c))
+                  .slice(0, 2);
+                if (cls.length) part += '.' + cls.join('.');
+                parts.unshift(part);
+                const candidate = parts.join(' > ');
+                try {
+                  if (document.querySelectorAll(candidate).length === 1) return candidate;
+                } catch {}
+                cur = cur.parentElement;
+              }
+              return parts.join(' > ');
+            }
+
+            let hoveredEl = null;
+            const onMove = (ev) => {
+              const target = document.elementFromPoint(ev.clientX, ev.clientY);
+              if (!target || target === banner || target === highlight || banner.contains(target)) return;
+              hoveredEl = target;
+              const r = target.getBoundingClientRect();
+              highlight.style.left = r.left + 'px';
+              highlight.style.top = r.top + 'px';
+              highlight.style.width = r.width + 'px';
+              highlight.style.height = r.height + 'px';
+              const selEl = document.getElementById('__cb_picker_sel');
+              if (selEl) selEl.textContent = computeSelector(target) || target.tagName.toLowerCase();
+            };
+
+            const cleanup = () => {
+              document.removeEventListener('mousemove', onMove, true);
+              document.removeEventListener('click', onClick, true);
+              document.removeEventListener('keydown', onKey, true);
+              banner.remove();
+              highlight.remove();
+              delete window.__chromeBandPickerCleanup;
+            };
+
+            const onClick = (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              ev.stopImmediatePropagation();
+              const target = hoveredEl || ev.target;
+              const selector = computeSelector(target);
+              const sampleText = (target?.innerText || target?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+              cleanup();
+              chrome.runtime.sendMessage({
+                type: 'picker.result',
+                selector,
+                sampleText,
+                url: location.href,
+                cancelled: false,
+              });
+            };
+
+            const onKey = (ev) => {
+              if (ev.key === 'Escape') {
+                ev.preventDefault();
+                cleanup();
+                chrome.runtime.sendMessage({ type: 'picker.result', cancelled: true, url: location.href });
+              }
+            };
+
+            window.__chromeBandPickerCleanup = cleanup;
+            document.addEventListener('mousemove', onMove, true);
+            document.addEventListener('click', onClick, true);
+            document.addEventListener('keydown', onKey, true);
+          },
+        });
+        result = { started: true, tabId: tab.id };
+        break;
+      }
+      case 'ai.status': {
+        const res = await callOffscreen('offscreen.aiStatus', { options: payload || {} });
+        result = {
+          status: res.status,
+          raw: res.raw,
+          api: res.api,
+          detail: res.detail,
+        };
+        break;
+      }
+      case 'ai.summarize': {
+        const res = await callOffscreen('offscreen.summarize', {
+          text: String(payload?.text || ''),
+          summaryType: payload?.type || 'tldr',
+          length: payload?.length || 'medium',
+          context: String(payload?.context || ''),
+        });
+        result = {
+          summary: res.summary,
+          provider: res.provider,
+          type: res.type,
+          length: res.length,
+        };
+        break;
+      }
+      default:
+        throw new Error(`Unknown RPC action: ${action}`);
+    }
+    sendJson({ type: 'rpc.result', id, ok: true, result });
+  } catch (err) {
+    sendJson({ type: 'rpc.result', id, ok: false, error: String(err?.message || err) });
+  }
+}
+
+// ── Chrome Event Listeners ───────────────────────────────────────────────────
+
+chrome.tabs.onCreated.addListener(scheduleTabsSnapshot);
+chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
+  if (changeInfo.status || changeInfo.title || changeInfo.url || changeInfo.pinned !== undefined || changeInfo.discarded !== undefined || changeInfo.groupId !== undefined) {
+    scheduleTabsSnapshot();
+  }
+});
+chrome.tabs.onRemoved.addListener(scheduleTabsSnapshot);
+chrome.tabs.onMoved.addListener(scheduleTabsSnapshot);
+chrome.tabs.onActivated.addListener(scheduleTabsSnapshot);
+chrome.tabs.onAttached.addListener(scheduleTabsSnapshot);
+chrome.tabs.onDetached.addListener(scheduleTabsSnapshot);
+
+if (chrome.tabGroups) {
+  chrome.tabGroups.onCreated.addListener(scheduleTabsSnapshot);
+  chrome.tabGroups.onUpdated.addListener(scheduleTabsSnapshot);
+  chrome.tabGroups.onRemoved.addListener(scheduleTabsSnapshot);
+}
+
+chrome.bookmarks.onCreated.addListener((id) => handleChromeBookmarkEvent(id));
+chrome.bookmarks.onChanged.addListener((id) => handleChromeBookmarkEvent(id));
+chrome.bookmarks.onMoved.addListener((id) => handleChromeBookmarkEvent(id));
+chrome.bookmarks.onRemoved.addListener((id) => handleChromeBookmarkEvent(id));
+chrome.bookmarks.onChildrenReordered.addListener((id) => handleChromeBookmarkEvent(id));
+if (chrome.bookmarks.onImportEnded) {
+  chrome.bookmarks.onImportEnded.addListener(() => handleChromeBookmarkEvent(null));
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === KEEPALIVE_ALARM) {
+    if (connected) {
+      sendJson({ type: 'ping' });
+    } else {
+      connect(false).catch(() => {});
+    }
+  } else if (alarm.name === RECOVERY_ALARM) {
+    pushAutoRecoverySnapshot().catch(() => {});
+  }
+});
+
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command !== 'stash-active-tab') return;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !isStorableUrl(tab.url)) return;
+  const highlightText = await captureSelectionFromTab(tab.id);
+  try {
+    const receipt = await commitStashViaHttp({
+      tabs: [
+        {
+          tabId: tab.id,
+          url: tab.url,
+          title: tab.title,
+          favIconUrl: tab.favIconUrl || '',
+          highlightText,
+        },
+      ],
+    });
+    if (Array.isArray(receipt.acceptedTabIds) && receipt.acceptedTabIds.includes(tab.id)) {
+      await safeCloseVerifiedTabs([{ id: tab.id, url: tab.url, skipPinned: false, skipActive: false }]);
+    }
+  } catch {
+    // Keep tab open if Chrome-Band did not confirm DB commit so nothing is lost (R01)
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    try {
+      if (msg.type === 'picker.result') {
+        sendJson({
+          type: 'scanner.elementPicked',
+          selector: msg.selector || '',
+          sampleText: msg.sampleText || '',
+          url: msg.url || '',
+          cancelled: !!msg.cancelled,
+        });
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg.type === 'popup.getStatus') {
+        const cfg = await getConfig();
+        // Auto-reconnect immediately if we already remember a token and aren't connected yet.
+        if (cfg.token && !connected) {
+          connect(false).catch(() => {});
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        if (!connected) {
+          await runConnectionProbe(cfg.port, cfg.token);
+        }
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        let highlightText = '';
+        let groupInfo = null;
+        if (activeTab?.id) {
+          highlightText = await captureSelectionFromTab(activeTab.id);
+          if (chrome.tabGroups && activeTab.groupId >= 0) {
+            groupInfo = await chrome.tabGroups.get(activeTab.groupId).catch(() => null);
+          }
+        }
+        sendResponse({
+          ok: true,
+          connected,
+          port: cfg.port,
+          token: cfg.token,
+          hasToken: !!cfg.token,
+          debug: getDebugSnapshot(cfg),
+          activeTab: activeTab
+            ? {
+                id: activeTab.id,
+                windowId: activeTab.windowId,
+                title: activeTab.title || activeTab.url,
+                url: activeTab.url || '',
+                favIconUrl: activeTab.favIconUrl || '',
+                pinned: !!activeTab.pinned,
+                groupId: activeTab.groupId ?? -1,
+                groupTitle: groupInfo?.title || '',
+                groupColor: groupInfo?.color || '',
+              }
+            : null,
+          highlightText,
+        });
+        return;
+      }
+
+      if (msg.type === 'popup.retryConnect') {
+        const cfg = await getConfig();
+        addDebugLog('info', 'Manual retry triggered from popup');
+        await connect(true);
+        await new Promise((r) => setTimeout(r, 450));
+        if (!connected) {
+          await runConnectionProbe(cfg.port, cfg.token);
+        }
+        sendResponse({ ok: true, connected, debug: getDebugSnapshot(cfg) });
+        return;
+      }
+
+      if (msg.type === 'popup.saveConfig') {
+        const port = Number(msg.port) || DEFAULT_PORT;
+        const token = String(msg.token || '').trim();
+        // Verify against local HTTP endpoint before persisting
+        const res = await fetch(`http://127.0.0.1:${port}/api/ping`, {
+          headers: { 'X-Chrome-Band-Token': token },
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || `Auth failed (HTTP ${res.status})`);
+        }
+        await chrome.storage.local.set({ port, token });
+        await connect(true);
+        sendResponse({ ok: true, connected: true });
+        return;
+      }
+
+      if (msg.type === 'popup.extractActiveTabText') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab?.id) throw new Error('No active tab');
+        const text = await extractPageTextFromTab(tab.id);
+        sendResponse({ ok: true, text, title: tab.title || '', url: tab.url || '' });
+        return;
+      }
+
+      if (msg.type === 'popup.stashActiveTab') {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab || !isStorableUrl(tab.url)) throw new Error('Current tab URL cannot be stashed');
+        const tags = String(msg.tags || '')
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const receipt = await commitStashViaHttp({
+          opId: msg.opId || generateOpId('stash'),
+          tabs: [
+            {
+              tabId: tab.id,
+              url: tab.url,
+              title: tab.title,
+              favIconUrl: tab.favIconUrl || '',
+              note: msg.note || '',
+              highlightText: msg.highlightText || '',
+              summary: msg.summary || '',
+              tags,
+            },
+          ],
+        });
+        let closeResult = null;
+        if (msg.closeTab && Array.isArray(receipt.acceptedTabIds) && receipt.acceptedTabIds.includes(tab.id)) {
+          closeResult = await safeCloseVerifiedTabs([
+            { id: tab.id, url: tab.url, skipPinned: false, skipActive: false },
+          ]);
+        }
+        sendResponse({ ok: true, opId: receipt.opId, closeResult });
+        return;
+      }
+
+      if (msg.type === 'popup.saveWindowSession') {
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab) throw new Error('No active window');
+        const state = await collectChromeTabState();
+        const groupMap = new Map(state.groups.map((g) => [g.id, g]));
+        const winTabs = state.tabs.filter((t) =>
+          msg.onlyGroupId != null && msg.onlyGroupId >= 0
+            ? t.groupId === msg.onlyGroupId
+            : t.windowId === activeTab.windowId
+        );
+        const storable = winTabs.filter((t) => isStorableUrl(t.url));
+        if (storable.length === 0) throw new Error('No storable tabs to save');
+
+        const receipt = await commitSessionViaHttp({
+          opId: msg.opId || generateOpId('sess'),
+          name: msg.name || `Window (${storable.length} tabs)`,
+          tabs: storable.map((t) => {
+            const grp = t.groupId >= 0 ? groupMap.get(t.groupId) : null;
+            return {
+              tabId: t.id,
+              windowKey: `win_${t.windowId}`,
+              groupKey: t.groupId >= 0 ? `grp_${t.windowId}_${t.groupId}` : '',
+              groupTitle: grp?.title || '',
+              groupColor: grp?.color || '',
+              index: t.index,
+              url: t.url,
+              title: t.title,
+              favIconUrl: t.favIconUrl,
+              pinned: t.pinned,
+            };
+          }),
+        });
+
+        let closeResult = null;
+        if (msg.closeTabs) {
+          const acceptedSet = new Set(receipt.acceptedTabIds || []);
+          const expectedTabs = storable
+            .filter((t) => !t.pinned && acceptedSet.has(t.id))
+            .map((t) => ({ id: t.id, url: t.url, skipPinned: true, skipActive: false }));
+          if (expectedTabs.length > 0) {
+            closeResult = await safeCloseVerifiedTabs(expectedTabs);
+          }
+        }
+        sendResponse({
+          ok: true,
+          opId: receipt.opId,
+          count: receipt.count || storable.length,
+          rejectedCount: (receipt.rejectedTabIds || []).length,
+          closeResult,
+        });
+        return;
+      }
+
+      sendResponse({ ok: false, error: 'Unknown message' });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err?.message || err) });
+    }
+  })();
+  return true;
+});
+
+function setupAlarms() {
+  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
+  chrome.alarms.create(RECOVERY_ALARM, { periodInMinutes: 5 });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setupAlarms();
+  connect(true).catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupAlarms();
+  connect(true).catch(() => {});
+});
+
+setupAlarms();
+updateBadge(false, 'Initializing…', false);
+connect(false).catch(() => {});

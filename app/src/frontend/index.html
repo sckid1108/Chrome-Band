@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="chromeband-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chrome-Band</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="bg-base-200 text-base-content h-screen flex flex-col overflow-hidden text-sm">
+
+  <!-- Top Band Header -->
+  <header class="bg-base-100 border-b border-base-300 px-3 py-2 flex items-center justify-between gap-2 shrink-0">
+    <div class="flex items-center gap-2 min-w-0">
+      <img src="assets/logo.png" alt="Chrome-Band" class="w-7 h-7 rounded-lg shrink-0" />
+      <div class="min-w-0">
+        <div class="font-semibold text-sm leading-tight tracking-tight flex items-center gap-1.5">
+          <span>Chrome-Band</span>
+          <span class="badge badge-ghost badge-xs font-mono opacity-65">v0.8</span>
+        </div>
+        <button id="bridgeStatusBtn" class="text-[11px] opacity-75 hover:opacity-100 flex items-center gap-1.5 truncate cursor-pointer" title="Click to open Settings &amp; Chrome Extension pairing">
+          <span id="bridgeDot" class="inline-block w-2 h-2 rounded-full bg-warning"></span>
+          <span id="bridgeStatusLabel">Waiting for Chrome extension…</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-0.5 shrink-0">
+      <div class="join mr-0.5">
+        <button id="dockLeftBtn" class="btn btn-ghost btn-xs btn-square join-item" title="Dock Chrome-Band to Left desktop column (click again to undock)" aria-label="Dock Left">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+            <rect x="4" y="4" width="4" height="16" fill="currentColor" opacity="0.35" stroke="none" />
+          </svg>
+        </button>
+        <button id="dockRightBtn" class="btn btn-ghost btn-xs btn-square join-item" title="Dock Chrome-Band to Right desktop column (click again to undock)" aria-label="Dock Right">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <line x1="15" y1="3" x2="15" y2="21" />
+            <rect x="16" y="4" width="4" height="16" fill="currentColor" opacity="0.35" stroke="none" />
+          </svg>
+        </button>
+      </div>
+      <button id="coffeeBtn" class="btn btn-ghost btn-xs btn-square" title="Support Tenuvah Designs — Buy Me a Coffee (buymeacoffee.com/tenuvahdesigns)" aria-label="Buy Me a Coffee">
+        <span class="w-5 h-5 rounded-md bg-neutral flex items-center justify-center p-0.5 shadow-xs">
+          <img src="assets/buymeacoffee.svg" alt="Buy Me a Coffee" class="w-3.5 h-3.5 object-contain" />
+        </span>
+      </button>
+      <button id="themeToggleBtn" class="btn btn-ghost btn-xs btn-square" title="Toggle Light / Dark Theme">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+      </button>
+      <button id="settingsBtn" class="btn btn-ghost btn-xs btn-square" title="Settings & Extension Pairing">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.26.1.54.15.82.15H21a2 2 0 1 1 0 4h-.09c-.66 0-1.26.39-1.51 1Z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Search + Primary Action Bar -->
+  <div class="bg-base-100 border-b border-base-300 px-3 py-2 flex items-center gap-2 shrink-0">
+    <label class="input input-xs input-bordered flex items-center gap-1.5 flex-1" title="Instant search across live tabs, stashed links, bookmarks, notes, and tags (Ctrl+K)">
+      <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 opacity-60 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+      </svg>
+      <input id="searchInput" type="search" class="grow" placeholder="Search tabs, bookmarks, notes… (Ctrl+K)" title="Search across all tabs, bookmarks, notes, and tags (Ctrl+K)" />
+    </label>
+    <button id="addItemBtn" class="btn btn-primary btn-xs shrink-0" title="Manually add a new URL to Tab Inbox or Chrome Bookmarks">
+      + Add
+    </button>
+  </div>
+
+  <!-- Navigation Tabs -->
+  <nav class="bg-base-100 border-b border-base-300 px-1.5 py-1.5 shrink-0">
+    <div id="navTabs" role="tablist" class="tabs tabs-box tabs-xs grid grid-cols-5 gap-0.5 bg-base-200 p-0.5">
+      <button role="tab" data-view="live" class="tab tab-active gap-0.5 px-1" title="View, search, freeze, stash, or close currently open Google Chrome tabs">
+        <span>Live</span>
+        <span id="countLive" class="badge badge-xs badge-ghost px-1">0</span>
+      </button>
+      <button role="tab" data-view="inbox" class="tab gap-0.5 px-1" title="Stashed tabs organized in a tree with protected Unsorted folder">
+        <span>Inbox</span>
+        <span id="countInbox" class="badge badge-xs badge-ghost px-1">0</span>
+      </button>
+      <button role="tab" data-view="bookmarks" class="tab gap-0.5 px-1" title="Chrome Bookmarks synced live 1:1 in both directions">
+        <span>Marks</span>
+        <span id="countBookmarks" class="badge badge-xs badge-ghost px-1">0</span>
+      </button>
+      <button role="tab" data-view="sessions" class="tab gap-0.5 px-1" title="Saved Chrome window/group Sessions and automatic crash-recovery snapshots">
+        <span>Sess</span>
+        <span id="countSessions" class="badge badge-xs badge-ghost px-1">0</span>
+      </button>
+      <button role="tab" data-view="scanner" class="tab gap-0.5 px-1" title="URL Update Scanner, Before/After Diffs, and Link-Health Monitor (right-click any link to Add to Scanner)">
+        <span>Scan</span>
+        <span id="countScanner" class="badge badge-xs badge-ghost px-1">0</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Contextual Sub-Toolbar (Filters / View Actions) -->
+  <div id="subToolbar" class="bg-base-200/80 border-b border-base-300 px-3 py-1.5 flex flex-wrap items-center gap-1.5 shrink-0 empty:hidden"></div>
+
+  <!-- Scrollable Band Content -->
+  <main id="contentArea" class="flex-1 overflow-y-auto band-scroll p-2.5 space-y-2"></main>
+
+  <!-- Compact Footer Status + Lower-Right Resize Grip -->
+  <footer class="bg-base-100 border-t border-base-300 pl-3 pr-1 py-1 flex items-center justify-between gap-2 text-[11px] shrink-0">
+    <span id="footerSummary" class="truncate opacity-70" title="Chrome-Band portable library &amp; bridge status">Portable mode active</span>
+    <div class="flex items-center gap-1.5 shrink-0">
+      <span id="footerSyncBadge" class="hidden badge badge-warning badge-xs" title="Bookmark edits waiting for Chrome to reconnect">0 queued</span>
+      <button id="resizeGrip" type="button" class="w-5 h-5 flex items-end justify-end p-0.5 text-base-content/45 hover:text-primary cursor-nwse-resize transition-colors" title="Drag to resize window (minimum 340 × 480)" aria-label="Resize window">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 pointer-events-none" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <path d="M14 6L6 14" />
+          <path d="M14 10L10 14" />
+          <path d="M14 13.5L13.5 14" />
+        </svg>
+      </button>
+    </div>
+  </footer>
+
+  <!-- Toast Stack -->
+  <div id="toastStack" class="toast toast-bottom toast-end z-50 p-3 pointer-events-none"></div>
+
+  <!-- Right-Click Context Menu for Bookmark Tree -->
+  <ul id="treeContextMenu" class="hidden fixed z-50 menu menu-xs bg-base-100 border border-base-300 rounded-box shadow-xl w-44 p-1"></ul>
+
+  <!-- Settings & Extension Pairing Modal -->
+  <dialog id="settingsModal" class="modal">
+    <div class="modal-box max-w-sm p-4 space-y-3 max-h-[88vh] overflow-y-auto band-scroll border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base flex items-center gap-2">
+          <img src="assets/bezel.png" alt="" class="w-5 h-5" />
+          <span>Chrome-Band Settings</span>
+        </h3>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close Settings">✕</button></form>
+      </div>
+
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold">Chrome Extension Bridge</span>
+          <span id="modalBridgeBadge" class="badge badge-xs badge-warning" title="Live WebSocket connection status">Disconnected</span>
+        </div>
+        <div class="text-[11px] opacity-75">
+          Local endpoint: <code id="modalEndpoint" class="selectable font-mono text-primary" title="Localhost bridge address (zero Windows Registry edits)">127.0.0.1:47821</code>
+        </div>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Pairing Token (saved automatically for startup auto-pair)</span>
+          <div class="join w-full">
+            <input id="modalTokenInput" type="text" readonly class="input input-xs input-bordered join-item flex-1 font-mono selectable" title="Secret local token shared with the Chrome-Band extension" />
+            <button id="copyTokenBtn" class="btn btn-primary btn-xs join-item" title="Copy Pairing Token to clipboard">Copy</button>
+          </div>
+        </label>
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <button id="regenTokenBtn" class="btn btn-ghost btn-xs text-warning" title="Generate a brand-new pairing token (your current token stays permanent unless you click this)">New Token</button>
+          <button id="openExtensionFolderBtn" type="button" class="btn btn-outline btn-primary btn-xs" title="Opens chrome://extensions in Chrome and opens Windows Explorer to ./extension so you can drag-and-drop it in">📂 Open Extension Folder</button>
+        </div>
+        <div class="text-[10px] opacity-70 bg-base-100 border border-base-300 rounded px-2 py-1.5 leading-relaxed">
+          <div class="font-semibold mb-0.5">Portable Extension Install (No Store):</div>
+          <div>1. Click <strong>Open Extension Folder</strong> above</div>
+          <div>2. Turn on <strong>Developer mode</strong> in <code>chrome://extensions</code></div>
+          <div>3. Drag &amp; drop the <code>extension</code> folder into Chrome, then paste the token</div>
+        </div>
+      </div>
+
+      <!-- Desktop Banding Controls -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2.5 border border-base-300">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold">Desktop Band Docking</span>
+          <span id="modalDockStatus" class="badge badge-xs badge-ghost" title="Current desktop docking mode">Normal</span>
+        </div>
+
+        <div class="join grid grid-cols-3 w-full">
+          <button id="modalDockLeftBtn" type="button" class="btn btn-xs join-item" title="Dock Chrome-Band to the left edge of the active monitor">Left</button>
+          <button id="modalDockNormalBtn" type="button" class="btn btn-xs join-item" title="Undock back to a standard movable window">Normal</button>
+          <button id="modalDockRightBtn" type="button" class="btn btn-xs join-item" title="Dock Chrome-Band to the right edge of the active monitor">Right</button>
+        </div>
+
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Docking Style</span>
+          <select id="dockStyleSelect" class="select select-xs select-bordered w-full" title="Choose between True Windows AppBar (reserves space so Chrome never overlaps) or Floating Edge-Snap">
+            <option value="appbar">True Windows AppBar (Reserves column — no overlap)</option>
+            <option value="float">Floating Edge-Snap (Always on top over edges)</option>
+          </select>
+        </label>
+
+        <label class="form-control w-full">
+          <div class="flex items-center justify-between mb-1">
+            <span class="label-text text-[11px]">Docked Band Width</span>
+            <span id="dockWidthReadout" class="text-[11px] font-mono opacity-80">380px</span>
+          </div>
+          <input id="dockWidthRange" type="range" min="340" max="640" step="10" value="380" class="range range-xs range-primary" title="Set the width of the docked desktop band (340px to 640px)" />
+        </label>
+      </div>
+
+      <!-- Alerts, Custom Sounds & Quiet Hours -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold">Alerts, Sounds &amp; Quiet Hours</span>
+          <button id="openSoundsDirBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" title="Open portable ./data/sounds/ folder to add custom .wav or .mp3 chimes">📂 Sounds</button>
+        </div>
+        <div id="customSoundsHint" class="text-[10px] opacity-65">Drop .wav/.mp3 files in ./data/sounds/ to use per-URL</div>
+        <label class="flex items-center justify-between cursor-pointer pt-0.5" title="Silence sounds, Windows toasts, and auto-opens during the quiet window">
+          <div>
+            <div class="text-xs font-medium">Enable Quiet Hours</div>
+            <div class="text-[10px] opacity-65">Updates still save badges &amp; diffs silently</div>
+          </div>
+          <input id="quietHoursToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+        </label>
+        <div class="grid grid-cols-2 gap-2">
+          <label class="form-control">
+            <span class="label-text text-[10px] mb-0.5">Quiet Start</span>
+            <input id="quietStartInput" type="time" value="22:00" class="input input-xs input-bordered w-full" title="Start of Quiet Hours window" />
+          </label>
+          <label class="form-control">
+            <span class="label-text text-[10px] mb-0.5">Quiet End</span>
+            <input id="quietEndInput" type="time" value="08:00" class="input input-xs input-bordered w-full" title="End of Quiet Hours window" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Auto-Sweep Rules (Stale Chrome Tabs) -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold">Auto-Sweep Stale Chrome Tabs</span>
+          <button id="settingsSweepNowBtn" type="button" class="btn btn-warning btn-soft btn-xs h-5 min-h-0 px-2" title="Preview and stash/close stale Chrome tabs right now">🧹 Sweep</button>
+        </div>
+        <label class="flex items-center justify-between cursor-pointer" title="Automatically stash &amp; close untouched Chrome tabs older than your threshold">
+          <span class="text-xs">Auto-Sweep in Background</span>
+          <input id="sweepEnabledToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+        </label>
+        <div class="grid grid-cols-2 gap-2">
+          <label class="form-control">
+            <span class="label-text text-[10px] mb-0.5">Untouched For</span>
+            <select id="sweepHoursSelect" class="select select-xs select-bordered w-full" title="Inactivity duration before a tab is considered stale">
+              <option value="2">2 hours</option>
+              <option value="8">8 hours</option>
+              <option value="24" selected>24 hours</option>
+              <option value="72">3 days</option>
+              <option value="168">7 days</option>
+            </select>
+          </label>
+          <label class="form-control">
+            <span class="label-text text-[10px] mb-0.5">Stash Into</span>
+            <select id="sweepFolderSelect" class="select select-xs select-bordered w-full" title="Target Inbox folder for auto-swept tabs"></select>
+          </label>
+        </div>
+        <div class="flex items-center justify-between gap-2 text-[11px]">
+          <label class="flex items-center gap-1.5 cursor-pointer" title="Never auto-sweep pinned Chrome tabs">
+            <input id="sweepSkipPinned" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
+            <span>Skip Pinned</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer" title="Never auto-sweep tabs playing audio/media">
+            <input id="sweepSkipAudible" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
+            <span>Skip Audible</span>
+          </label>
+        </div>
+        <label class="form-control w-full">
+          <span class="label-text text-[10px] mb-0.5">Never Auto-Sweep Domains (comma separated)</span>
+          <input id="sweepAllowlistInput" type="text" class="input input-xs input-bordered w-full font-mono" placeholder="mail.google.com, localhost" title="Domains exempt from Auto-Sweep" />
+        </label>
+      </div>
+
+      <label class="flex items-center justify-between cursor-pointer bg-base-200 rounded-box p-2.5 border border-base-300" title="When enabled, clicking the X button hides Chrome-Band to the Windows System Tray instead of quitting">
+        <div>
+          <div class="text-xs font-medium">Hide to System Tray on Close</div>
+          <div class="text-[11px] opacity-65">Keeps Chrome bridge running in background</div>
+        </div>
+        <input id="hideOnCloseToggle" type="checkbox" class="toggle toggle-primary toggle-sm" title="Toggle Hide to System Tray on Close" />
+      </label>
+
+      <!-- Local AI Summarizer (Phase 3.1 + 3.3 Pluggable SummarizerProvider) -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold">✨ Local AI Summarizer</span>
+          <div class="flex items-center gap-1">
+            <span id="modalAiBadge" class="badge badge-xs badge-ghost" title="Chrome Built-in Summarizer (Gemini Nano) status">Checking…</span>
+            <button id="refreshAiStatusBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1" title="Re-check Chrome Built-in Summarizer availability">↻</button>
+          </div>
+        </div>
+
+        <div class="space-y-1.5 text-[11px]">
+          <label class="flex items-start gap-2 p-2 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Primary online mode: uses Chrome Built-in Gemini Nano (0 MB in Chrome-Band), but requires Chrome connected and an extension click">
+            <input type="radio" name="aiProviderRadio" value="online" class="radio radio-xs radio-primary mt-0.5" checked />
+            <span class="min-w-0 flex-1 leading-snug">
+              <span class="font-semibold block">Online — Chrome Built-in (Gemini Nano)</span>
+              <span class="text-[10px] opacity-70">Uses less RAM, but must be online/connected and click Extension to summarize.</span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2 p-2 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Offline packaged flan-t5-small ONNX: uses more RAM while active (auto-unloads after 2m idle), works offline with Chrome closed and zero extension clicks">
+            <input type="radio" name="aiProviderRadio" value="offline" class="radio radio-xs radio-primary mt-0.5" />
+            <span class="min-w-0 flex-1 leading-snug">
+              <span class="font-semibold block">Offline — Packaged flan-t5-small (ONNX)</span>
+              <span class="text-[10px] opacity-70">Uses more RAM (auto-unloads after 2m idle), works offline with Chrome closed &amp; no extension click.</span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2 p-2 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Pure zero-AI mode: disables all AI summarization">
+            <input type="radio" name="aiProviderRadio" value="off" class="radio radio-xs radio-primary mt-0.5" />
+            <span class="min-w-0 flex-1 leading-snug">
+              <span class="font-semibold block">Off — Pure Zero-AI Mode</span>
+              <span class="text-[10px] opacity-70">Disables summarization completely (0 MB RAM).</span>
+            </span>
+          </label>
+        </div>
+
+        <label id="aiAutoFallbackRow" class="flex items-center justify-between gap-2 cursor-pointer pt-0.5" title="Automatically use packaged offline flan-t5-small if Chrome is closed or Gemini Nano is unavailable">
+          <span class="text-[11px]">Auto-fallback to Offline when Chrome is closed</span>
+          <input id="aiAutoFallbackToggle" type="checkbox" class="toggle toggle-primary toggle-xs" checked />
+        </label>
+
+        <div class="flex items-center justify-between gap-2 text-[10px] pt-1 border-t border-base-300">
+          <span id="modalOfflineT5Status" class="opacity-75">Offline T5: Packaged · Unloaded (0 MB)</span>
+          <button id="unloadOfflineT5Btn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" disabled title="Immediately free flan-t5-small from RAM (also unloads automatically after 2 min idle)">Unload RAM</button>
+        </div>
+
+        <div id="modalAiDetail" class="text-[10px] opacity-65">Packaged offline — zero downloads ever.</div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <label class="form-control">
+            <span class="label-text text-[10px] mb-0.5">Default Style</span>
+            <select id="aiSummaryTypeSelect" class="select select-xs select-bordered w-full" title="Default summary style — TL;DR: concise paragraph overview of the main takeaway; Key Points: bulleted list of the main facts &amp; highlights">
+              <option value="tldr" title="TL;DR (Too Long; Didn't Read): concise paragraph overview of the main takeaway">TL;DR Paragraph</option>
+              <option value="key-points" title="Key Points: scannable bulleted list of the main facts &amp; highlights">Key Points</option>
+            </select>
+          </label>
+          <label class="form-control">
+            <span class="label-text text-[10px] mb-0.5">Default Length</span>
+            <select id="aiSummaryLengthSelect" class="select select-xs select-bordered w-full" title="Default length (1 to 10 sentences)">
+              <option value="short">Short (1–3)</option>
+              <option value="medium" selected>Medium (4–6)</option>
+              <option value="long">Detailed (7–10)</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Offline Semantic Search & Auto-Categorization (Phase 3.2 — Packaged bge-small-en-v1.5) -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold">🧠 Offline Semantic Search</span>
+          <span id="modalSemanticBadge" class="badge badge-xs badge-ghost" title="Packaged bge-small-en-v1.5 ONNX runtime status (0 MB RAM when disabled)">Unloaded · 0 MB</span>
+        </div>
+        <label class="flex items-center justify-between cursor-pointer" title="Load the packaged offline bge-small-en-v1.5 model into memory for Hybrid Ctrl+K search and 1-click folder/tag suggestions across Live tabs, Inbox, and Bookmarks (zero downloads; turning off immediately frees RAM)">
+          <div>
+            <div class="text-xs font-medium">Enable Semantic Search</div>
+            <div class="text-[10px] opacity-65">Packaged offline · loads into RAM only when ON</div>
+          </div>
+          <input id="semanticEnabledToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+        </label>
+
+        <div id="semanticStatsRow" class="space-y-1.5 pt-1 border-t border-base-300">
+          <div class="flex items-center justify-between gap-1 text-[10px]">
+            <span id="semanticIndexSummary" class="opacity-75 truncate">0 indexed · 0 KB vectors</span>
+            <div class="flex items-center gap-0.5 shrink-0">
+              <button id="semanticReindexBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" title="Index or re-index all Inbox and Bookmark links locally in background Web Worker">↻ Index</button>
+              <button id="semanticClearIndexBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1 text-error/80 hover:text-error" title="Clear stored SQLite semantic embedding vectors (frees vector BLOB space)">Clear</button>
+            </div>
+          </div>
+          <progress id="semanticProgressBar" class="progress progress-primary w-full h-1.5" value="0" max="100"></progress>
+        </div>
+
+        <div class="space-y-1.5 pt-1 border-t border-base-300">
+          <label class="flex items-center justify-between cursor-pointer" title="Automatically move newly stashed Unsorted links into matching folders when similarity meets or exceeds the threshold (with Undo toast)">
+            <span class="text-xs">Auto-File Unsorted Links</span>
+            <input id="semanticAutoFileToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          </label>
+          <label class="form-control w-full">
+            <div class="flex items-center justify-between text-[10px] mb-0.5">
+              <span class="opacity-70">Auto-File Confidence Threshold</span>
+              <span id="semanticThresholdReadout" class="font-mono font-semibold">88%</span>
+            </div>
+            <input id="semanticThresholdRange" type="range" min="75" max="95" step="1" value="88" class="range range-xs range-primary" title="Minimum semantic similarity percentage required before auto-filing an Unsorted link (75% to 95%)" />
+          </label>
+        </div>
+        <div id="semanticErrorHint" class="hidden text-[10px] text-error bg-error/10 rounded px-2 py-1 break-words"></div>
+      </div>
+
+      <!-- Privacy & Background Network Controls (R12) -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold">Privacy &amp; Network</span>
+          <span class="badge badge-xs badge-ghost">Local-First</span>
+        </div>
+        <label class="flex items-center justify-between gap-2 cursor-pointer" title="Disable all background network requests (favicon lookups, scheduled watches, and health checks) for strict offline operation">
+          <div>
+            <div class="text-xs font-medium">Offline / No Background Network</div>
+            <div class="text-[10px] opacity-65">Zero outbound requests while enabled</div>
+          </div>
+          <input id="privacyOfflineToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+        </label>
+        <label class="flex items-center justify-between gap-2 cursor-pointer" title="Optional: allow Google favicon fallback for public domains (never used for private/local hostnames; off by default)">
+          <div>
+            <div class="text-xs font-medium">Google Favicon Fallback</div>
+            <div class="text-[10px] opacity-65">Off by default; private hosts are never queried</div>
+          </div>
+          <input id="privacyThirdPartyFaviconToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+        </label>
+        <label class="flex items-center justify-between gap-2 cursor-pointer" title="Optional: allow periodic background HEAD checks on saved links (off by default; manual Health button still works anytime)">
+          <div>
+            <div class="text-xs font-medium">Background Link-Health Checks</div>
+            <div class="text-[10px] opacity-65">Off by default; use manual Health button anytime</div>
+          </div>
+          <input id="privacyBgHealthToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+        </label>
+      </div>
+
+      <!-- Sync Safety & Profile Conflict Alerts (R02 / R04) -->
+      <div id="syncSafetyBox" class="hidden bg-warning/10 rounded-box p-3 space-y-2 border border-warning/40 text-xs">
+        <div id="profileConflictRow" class="hidden space-y-1.5">
+          <div class="font-semibold text-warning">Different Chrome Profile Detected</div>
+          <div id="profileConflictDetail" class="text-[11px] opacity-80"></div>
+          <button id="confirmProfileSwitchBtn" type="button" class="btn btn-warning btn-xs" title="Explicitly replace the paired Chrome profile identity">Confirm Profile Switch</button>
+        </div>
+        <div id="bookmarkQuarantineRow" class="hidden space-y-1.5">
+          <div class="font-semibold text-warning">Large Bookmark Removal Quarantined</div>
+          <div id="bookmarkQuarantineDetail" class="text-[11px] opacity-80"></div>
+          <button id="confirmLargeRemovalBtn" type="button" class="btn btn-warning btn-xs" title="Allow the incoming Chrome bookmark tree to prune missing mirrored bookmarks">Confirm &amp; Sync Tree</button>
+        </div>
+        <div id="failedSyncOpsRow" class="hidden space-y-1.5">
+          <div class="font-semibold text-error">Bookmark Sync Conflicts / Failures</div>
+          <div id="failedSyncOpsDetail" class="text-[11px] opacity-80"></div>
+          <button id="retryFailedSyncBtn" type="button" class="btn btn-outline btn-xs" title="Retry queued bookmark operations that failed">Retry Failed Sync Ops</button>
+        </div>
+      </div>
+
+      <!-- SQLite Storage & Database Maintenance -->
+      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold">Portable Storage &amp; DB Hygiene</span>
+          <span id="modalDbSizeBadge" class="badge badge-xs badge-ghost font-mono">0 KB</span>
+        </div>
+        <div id="modalStorageSummary" class="text-[11px] opacity-75">Loading storage stats…</div>
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10px] opacity-65">Auto-capped: ≤5 snaps/link · ≤15 recovery</span>
+          <button id="compactDbBtn" type="button" class="btn btn-outline btn-xs h-6 min-h-0 px-2" title="Prune non-latest snapshots older than 30 days and VACUUM SQLite to reclaim disk space">Compact DB</button>
+        </div>
+      </div>
+
+      <div class="text-[11px] opacity-65 break-all">
+        <span class="font-semibold">Portable DB:</span>
+        <span id="modalDbPath" class="selectable font-mono"></span>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Add / Edit Item Modal -->
+  <dialog id="itemModal" class="modal">
+    <div class="modal-box max-w-sm p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h3 id="itemModalTitle" class="font-bold text-base">Edit Link</h3>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close modal">✕</button></form>
+      </div>
+      <form id="itemForm" class="space-y-2.5">
+        <input id="itemIdField" type="hidden" />
+        <div id="itemSpaceRow" class="form-control">
+          <span class="label-text text-[11px] mb-1">Save To</span>
+          <select id="itemSpaceField" class="select select-xs select-bordered w-full" title="Choose whether to save in Tab Inbox or directly into Chrome Bookmarks">
+            <option value="inbox">Tab Inbox</option>
+            <option value="bookmark">Chrome Bookmarks</option>
+          </select>
+        </div>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Title</span>
+          <input id="itemTitleField" type="text" class="input input-xs input-bordered w-full" title="Display title for this link" required />
+        </label>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">URL</span>
+          <input id="itemUrlField" type="url" class="input input-xs input-bordered w-full font-mono" title="Full web address (http:// or https://)" required />
+        </label>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Folder</span>
+          <select id="itemFolderField" class="select select-xs select-bordered w-full" title="Select target folder"></select>
+        </label>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Note ("Why I saved this")</span>
+          <textarea id="itemNoteField" rows="2" class="textarea textarea-xs textarea-bordered w-full" placeholder="Optional note…" title="Personal note explaining why you saved this link"></textarea>
+        </label>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Captured Highlight</span>
+          <textarea id="itemHighlightField" rows="2" class="textarea textarea-xs textarea-bordered w-full italic" placeholder="Optional highlighted quote…" title="Highlighted excerpt captured from the page"></textarea>
+        </label>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">✨ AI Summary (Local)</span>
+          <textarea id="itemSummaryField" rows="2" class="textarea textarea-xs textarea-bordered w-full" placeholder="Optional local 1–10 sentence summary…" title="Local AI summary generated via Chrome Built-in Gemini Nano (editable)"></textarea>
+        </label>
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Tags (comma separated)</span>
+          <input id="itemTagsField" type="text" class="input input-xs input-bordered w-full" placeholder="research, tools, docs" title="Comma-separated tags for filtering" />
+        </label>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" id="itemCancelBtn" class="btn btn-ghost btn-xs" title="Discard changes and close">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-xs" title="Save link (and sync to Chrome if in Bookmarks)">Save</button>
+        </div>
+      </form>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Move Inbox Link to Chrome Bookmarks Modal -->
+  <dialog id="moveBookmarkModal" class="modal">
+    <div class="modal-box max-w-sm p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base">Move to Chrome Bookmarks</h3>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close modal">✕</button></form>
+      </div>
+      <p id="moveBookmarkItemTitle" class="text-xs opacity-80 line-clamp-2"></p>
+      <input id="moveBookmarkItemId" type="hidden" />
+      <label class="form-control w-full">
+        <span class="label-text text-[11px] mb-1">Target Chrome Bookmark Folder</span>
+        <select id="moveBookmarkFolderSelect" class="select select-xs select-bordered w-full" title="Choose the Chrome Bookmark folder to move this link into"></select>
+      </label>
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" id="moveCancelBtn" class="btn btn-ghost btn-xs" title="Cancel moving this link">Cancel</button>
+        <button type="button" id="moveConfirmBtn" class="btn btn-primary btn-xs" title="Promote this link into Chrome Bookmarks and sync immediately">Move &amp; Sync to Chrome</button>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Styled Prompt Modal (replaces native Win32 prompt) -->
+  <dialog id="promptModal" class="modal">
+    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 id="promptModalTitle" class="font-bold text-sm flex items-center gap-2">
+          <img src="assets/bezel.png" alt="" class="w-4 h-4 shrink-0" />
+          <span id="promptModalHeading">Enter Value</span>
+        </h3>
+        <button type="button" id="promptCloseX" class="btn btn-ghost btn-xs btn-circle" title="Cancel">✕</button>
+      </div>
+      <form id="promptForm" class="space-y-3">
+        <label class="form-control w-full">
+          <span id="promptLabel" class="label-text text-xs mb-1.5 opacity-80"></span>
+          <input id="promptInput" type="text" class="input input-sm input-bordered w-full" autocomplete="off" required />
+        </label>
+        <div class="flex justify-end gap-2">
+          <button type="button" id="promptCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
+          <button type="submit" id="promptOkBtn" class="btn btn-primary btn-xs" title="Confirm">OK</button>
+        </div>
+      </form>
+    </div>
+    <div id="promptBackdrop" class="modal-backdrop bg-black/40"></div>
+  </dialog>
+
+  <!-- Styled Confirm Modal (replaces native Win32 confirm) -->
+  <dialog id="confirmModal" class="modal">
+    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="font-bold text-sm flex items-center gap-2 min-w-0">
+          <img src="assets/bezel.png" alt="" class="w-4 h-4 shrink-0" />
+          <span id="confirmModalHeading" class="truncate">Confirm</span>
+        </h3>
+        <button type="button" id="confirmCloseX" class="btn btn-ghost btn-xs btn-circle" title="Cancel">✕</button>
+      </div>
+      <p id="confirmDetail" class="text-xs opacity-80 leading-relaxed"></p>
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" id="confirmCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
+        <button type="button" id="confirmOkBtn" class="btn btn-error btn-xs" title="Confirm action">Confirm</button>
+      </div>
+    </div>
+    <div id="confirmBackdrop" class="modal-backdrop bg-black/40"></div>
+  </dialog>
+
+  <!-- Styled URL Scanner Watch Config Modal -->
+  <dialog id="watchModal" class="modal">
+    <div class="modal-box max-w-sm p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="font-bold text-sm flex items-center gap-2 min-w-0">
+          <img src="assets/bezel.png" alt="" class="w-4 h-4 shrink-0" />
+          <span id="watchModalHeading" class="truncate">Add to Scanner</span>
+        </h3>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close">✕</button></form>
+      </div>
+
+      <form id="watchForm" class="space-y-2.5 text-xs">
+        <input id="watchItemId" type="hidden" />
+        <input id="watchItemUrl" type="hidden" />
+
+        <div id="watchItemLabel" class="text-[11px] opacity-75 truncate bg-base-200 px-2 py-1 rounded"></div>
+
+        <label class="flex items-center justify-between cursor-pointer bg-base-200 rounded-box px-2.5 py-2 border border-base-300" title="Enable or pause scheduled update scanning for this URL">
+          <span class="font-medium">Watch for Updates</span>
+          <input id="watchEnabled" type="checkbox" class="toggle toggle-primary toggle-sm" checked />
+        </label>
+
+        <div class="grid grid-cols-2 gap-2">
+          <label class="form-control">
+            <span class="label-text text-[11px] mb-1">Check Cadence</span>
+            <select id="watchInterval" class="select select-xs select-bordered w-full" title="How often to check this page for changes">
+              <option value="15">Every 15 min</option>
+              <option value="60" selected>Hourly</option>
+              <option value="360">Every 6 hours</option>
+              <option value="1440">Daily</option>
+              <option value="10080">Weekly</option>
+            </select>
+          </label>
+          <label class="form-control">
+            <span class="label-text text-[11px] mb-1">Fetch Mode</span>
+            <select id="watchFetchMode" class="select select-xs select-bordered w-full" title="Auto discovers RSS/Atom or extracts readable text; CSS targets one element; Chrome Session uses your logged-in Chrome tab">
+              <option value="auto">Auto (RSS → Text)</option>
+              <option value="selector">CSS Element</option>
+              <option value="chrome">Chrome Session (Auth)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="bg-base-200 rounded-box p-2.5 border border-base-300 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold">Target Element (Optional)</span>
+            <button type="button" id="pickElementBtn" class="btn btn-primary btn-xs h-5 min-h-0 px-2" title="Opens this page in Chrome with a point-and-click highlighter so you can pick the exact price, badge, or section to watch">
+              🎯 Pick in Chrome
+            </button>
+          </div>
+          <input id="watchSelector" type="text" class="input input-xs input-bordered w-full font-mono" placeholder="Leave blank for whole page, or CSS selector…" title="Optional CSS selector (e.g. #price-box .amount)" />
+          <div id="watchSelectorPreview" class="text-[10px] opacity-70 truncate empty:hidden"></div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <label class="form-control">
+            <span class="label-text text-[11px] mb-1">Alert Condition</span>
+            <select id="watchCondType" class="select select-xs select-bordered w-full" title="Filter out noisy changes with a trigger rule">
+              <option value="any">Any meaningful change</option>
+              <option value="contains">Text contains…</option>
+              <option value="below">Number drops below…</option>
+              <option value="ignore">Ignore regex…</option>
+            </select>
+          </label>
+          <label class="form-control">
+            <span class="label-text text-[11px] mb-1">Condition Value</span>
+            <input id="watchCondValue" type="text" class="input input-xs input-bordered w-full" placeholder="e.g. In Stock or 900" title="Keyword, numeric threshold, or ignore regex pattern" />
+          </label>
+        </div>
+
+        <div class="bg-base-200 rounded-box p-2.5 border border-base-300 space-y-2">
+          <div class="text-[11px] font-semibold">When Updated:</div>
+          <div class="flex items-center justify-between gap-2">
+            <label class="flex items-center gap-1.5 cursor-pointer" title="Play a chime sound when this page updates">
+              <input id="watchSoundOn" type="checkbox" class="checkbox checkbox-xs checkbox-primary" />
+              <span>Play Sound</span>
+            </label>
+            <div class="flex items-center gap-1">
+              <select id="watchSoundName" class="select select-xs select-bordered w-24" title="Choose alert chime sound">
+                <option value="chime">Soft Chime</option>
+                <option value="ping">Sonar Ping</option>
+                <option value="bell">Triple Bell</option>
+              </select>
+              <button type="button" id="testSoundBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Preview selected chime sound">▶</button>
+            </div>
+          </div>
+          <label class="flex items-center justify-between cursor-pointer" title="Show a native Windows toast notification when updated">
+            <span>Windows Toast Notification</span>
+            <input id="watchToastOn" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
+          </label>
+          <div class="flex items-center justify-between gap-2">
+            <label class="flex items-center gap-1.5 cursor-pointer" title="Automatically open the updated page in Chrome (protected by cooldown)">
+              <input id="watchAutoOpen" type="checkbox" class="checkbox checkbox-xs checkbox-primary" />
+              <span>Auto-Open in Chrome</span>
+            </label>
+            <select id="watchCooldown" class="select select-xs select-bordered w-24" title="Minimum cooldown between auto-opens to prevent tab spam">
+              <option value="15">15m cool</option>
+              <option value="60" selected>1h cool</option>
+              <option value="360">6h cool</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <button type="button" id="removeWatchBtn" class="btn btn-ghost btn-xs text-error hidden" title="Stop watching and remove from Scanner">Remove</button>
+          <div class="flex items-center gap-2 ml-auto">
+            <button type="button" id="watchCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary btn-xs" title="Save Scanner watch rules and capture baseline">Save &amp; Watch</button>
+          </div>
+        </div>
+      </form>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Styled Before/After Diff Modal -->
+  <dialog id="diffModal" class="modal">
+    <div class="modal-box max-w-sm p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <h3 id="diffModalTitle" class="font-bold text-sm truncate">Page Updated</h3>
+          <div id="diffModalMeta" class="text-[11px] opacity-65 truncate"></div>
+        </div>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close diff">✕</button></form>
+      </div>
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[11px] opacity-70">Before / After Diff</span>
+        <button type="button" id="diffSummarizeBtn" class="btn btn-primary btn-soft btn-xs h-6 min-h-0 px-2" title="Distill these changed lines into a 1–3 sentence plain-English summary using Chrome Built-in Gemini Nano">✨ Summarize What Changed</button>
+      </div>
+      <div id="diffAiSummaryBox" class="hidden rounded-box bg-primary/10 border border-primary/30 p-2.5 space-y-1 text-xs">
+        <div class="text-[10px] font-semibold text-primary">✨ Local Change Summary (Gemini Nano)</div>
+        <div id="diffAiSummaryText" class="leading-relaxed whitespace-pre-line selectable"></div>
+      </div>
+      <div id="diffModalBody" class="space-y-2 max-h-72 overflow-y-auto band-scroll text-xs"></div>
+      <div class="flex items-center justify-between gap-2 pt-1">
+        <button type="button" id="diffMarkSeenBtn" class="btn btn-outline btn-xs" title="Clear the unread update badge">✓ Mark Seen</button>
+        <div class="flex items-center gap-1.5">
+          <button type="button" id="diffConfigBtn" class="btn btn-ghost btn-xs" title="Edit watch settings for this URL">⚙ Watch</button>
+          <button type="button" id="diffOpenUrlBtn" class="btn btn-primary btn-xs" title="Open updated page in Chrome">Open</button>
+        </div>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Styled 1-Click Snooze / Resurface Later Modal -->
+  <dialog id="snoozeModal" class="modal">
+    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="font-bold text-sm flex items-center gap-1.5">
+          <span>⏰</span>
+          <span>Snooze / Resurface Later</span>
+        </h3>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close">✕</button></form>
+      </div>
+      <input id="snoozeItemId" type="hidden" />
+      <div id="snoozeItemTitle" class="text-[11px] opacity-75 truncate bg-base-200 px-2 py-1 rounded"></div>
+
+      <div class="space-y-1.5 text-xs">
+        <button type="button" data-snooze-preset="tonight" class="btn btn-outline btn-xs w-full justify-between" title="Resurface tonight at 7:00 PM (or in 2 hours if past 6:30 PM)">
+          <span>🌙 Tonight</span><span class="opacity-65 font-normal">7:00 PM</span>
+        </button>
+        <button type="button" data-snooze-preset="tomorrow" class="btn btn-outline btn-xs w-full justify-between" title="Resurface tomorrow morning at 9:00 AM">
+          <span>☀ Tomorrow Morning</span><span class="opacity-65 font-normal">9:00 AM</span>
+        </button>
+        <button type="button" data-snooze-preset="nextweek" class="btn btn-outline btn-xs w-full justify-between" title="Resurface next Monday at 9:00 AM">
+          <span>📅 Next Week</span><span class="opacity-65 font-normal">Mon 9:00 AM</span>
+        </button>
+      </div>
+
+      <div class="flex items-end gap-1.5 pt-1 border-t border-base-200">
+        <label class="form-control flex-1">
+          <span class="label-text text-[10px] mb-0.5">Custom Date &amp; Time</span>
+          <input id="snoozeCustomInput" type="datetime-local" class="input input-xs input-bordered w-full" title="Pick any custom reminder date and time" />
+        </label>
+        <button type="button" id="snoozeCustomApplyBtn" class="btn btn-primary btn-xs" title="Set custom snooze reminder">Set</button>
+      </div>
+
+      <label class="flex items-center justify-between cursor-pointer text-xs">
+        <span>Auto-open in Chrome when due</span>
+        <input id="snoozeAutoOpenToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" title="Automatically open this link in Chrome when the snooze timer fires" />
+      </label>
+
+      <div class="flex items-center justify-between pt-1">
+        <button type="button" id="clearSnoozeBtn" class="btn btn-ghost btn-xs text-error hidden" title="Cancel the active snooze timer">Clear Snooze</button>
+        <button type="button" id="snoozeCancelBtn" class="btn btn-ghost btn-xs ml-auto" title="Close">Cancel</button>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Styled Offline Cached Reader & Snapshot Diff Modal -->
+  <dialog id="readerModal" class="modal">
+    <div class="modal-box max-w-md w-11/12 p-4 space-y-2.5 border border-base-300 shadow-xl flex flex-col max-h-[86vh]">
+      <div class="flex items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0">
+          <h3 id="readerModalTitle" class="font-bold text-sm truncate">Offline Reader</h3>
+          <div id="readerModalMeta" class="text-[11px] opacity-65 truncate"></div>
+        </div>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close Reader">✕</button></form>
+      </div>
+
+      <div class="flex items-center justify-between gap-1.5 pb-1.5 border-b border-base-300 shrink-0">
+        <div class="join">
+          <button type="button" id="readerTabReadBtn" class="btn btn-xs btn-primary join-item" title="Read cached offline text snapshot">📖 Reader</button>
+          <button type="button" id="readerTabDiffBtn" class="btn btn-xs btn-ghost join-item" title="Compare saved snapshots over time">± Diff History</button>
+        </div>
+        <div class="flex items-center gap-1">
+          <button type="button" id="readerFontDecBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Decrease text size">A-</button>
+          <button type="button" id="readerFontIncBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Increase text size">A+</button>
+          <button type="button" id="readerRefreshSnapBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Capture a fresh offline snapshot now">↻</button>
+        </div>
+      </div>
+
+      <div id="readerModalBody" class="flex-1 overflow-y-auto band-scroll space-y-2.5 min-h-[160px] pr-1"></div>
+
+      <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-base-300 shrink-0">
+        <button type="button" id="readerCopyBtn" class="btn btn-ghost btn-xs" title="Copy clean readable text to clipboard">📋 Copy</button>
+        <div class="flex items-center gap-1.5">
+          <button type="button" id="readerLivePreviewBtn" class="btn btn-outline btn-primary btn-xs" title="Open live webpage in a lightweight TinyJS child WebView2 window (bypasses iframe blocks &amp; frees RAM on close)">🌐 Live Preview</button>
+          <button type="button" id="readerOpenChromeBtn" class="btn btn-primary btn-xs" title="Open in Google Chrome">Chrome</button>
+        </div>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Styled Browse Inbox Folder Picker Modal (for Live Tab right-click "Add to Inbox Folder…") -->
+  <dialog id="pickInboxFolderModal" class="modal">
+    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="font-bold text-sm flex items-center gap-1.5">
+          <span>📥</span>
+          <span>Add to Inbox Folder</span>
+        </h3>
+        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Cancel">✕</button></form>
+      </div>
+      <input id="pickInboxTabId" type="hidden" />
+      <div id="pickInboxTabLabel" class="text-[11px] opacity-75 truncate bg-base-200 px-2 py-1 rounded"></div>
+
+      <div class="flex items-center justify-between gap-2 text-[11px]">
+        <span class="font-semibold opacity-75">Browse Folders</span>
+        <button type="button" id="pickInboxNewFolderBtn" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" title="Create a new Inbox folder inside the selected folder">+ New Folder</button>
+      </div>
+
+      <div id="pickInboxFolderTree" class="max-h-52 overflow-y-auto band-scroll rounded-box border border-base-300 bg-base-200/60 p-1.5 space-y-0.5 text-xs"></div>
+
+      <label class="flex items-center justify-between cursor-pointer text-xs">
+        <span>Close tab in Chrome after stashing</span>
+        <input id="pickInboxCloseTabToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked title="Close the tab in Chrome to free RAM once saved to the chosen folder" />
+      </label>
+
+      <div class="flex justify-end gap-2 pt-1">
+        <button type="button" id="pickInboxCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
+        <button type="button" id="pickInboxConfirmBtn" class="btn btn-primary btn-xs" title="Stash this tab into the selected Inbox folder">Add to Folder</button>
+      </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <!-- Styled Subfolder-Aware Smart Sort Confirmation Modal -->
+  <dialog id="smartSortModal" class="modal">
+    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="font-bold text-sm flex items-center gap-1.5 min-w-0">
+          <span>🧠</span>
+          <span class="truncate">Smart Sort to Inbox</span>
+        </h3>
+        <button type="button" id="smartSortCloseX" class="btn btn-ghost btn-xs btn-circle" title="Cancel and close without moving">✕</button>
+      </div>
+
+      <!-- Link Preview Card -->
+      <div class="rounded-box bg-base-200 border border-base-300 px-2.5 py-2 space-y-0.5 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span id="smartSortSourceBadge" class="text-[11px] font-semibold text-primary">📥 From Unsorted</span>
+          <span id="smartSortItemDomain" class="text-[10px] font-mono opacity-65 truncate max-w-[130px]"></span>
+        </div>
+        <div id="smartSortItemTitle" class="font-medium leading-snug line-clamp-2"></div>
+      </div>
+
+      <!-- Loading State -->
+      <div id="smartSortLoading" class="hidden py-4 flex items-center justify-center gap-2 text-xs opacity-75">
+        <span class="loading loading-spinner loading-xs text-primary"></span>
+        <span>Analyzing folders &amp; subfolders…</span>
+      </div>
+
+      <!-- Mode A: Recommended Folder / Subfolder Picker -->
+      <div id="smartSortViewMatch" class="hidden space-y-2.5 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[11px] font-semibold opacity-75">Recommended Inbox Folder</span>
+          <span id="smartSortEngineBadge" class="badge badge-xs badge-ghost font-mono text-[10px]" title="Matching engine used for this recommendation">bge-small</span>
+        </div>
+
+        <div id="smartSortMatchList" class="space-y-1.5 max-h-48 overflow-y-auto band-scroll"></div>
+
+        <label id="smartSortCloseTabRow" class="hidden flex items-center justify-between gap-2 pt-0.5 cursor-pointer" title="Close the live tab in Google Chrome after moving it into Inbox">
+          <span>Close tab in Chrome after moving</span>
+          <input id="smartSortCloseTabToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
+        </label>
+
+        <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-base-300">
+          <button type="button" id="smartSortCancelMatchBtn" class="btn btn-ghost btn-xs" title="Cancel without moving this link">Cancel</button>
+          <div class="flex items-center gap-1.5">
+            <button type="button" id="smartSortSwitchNewBtn" class="btn btn-outline btn-xs" title="Create a new top-level Inbox folder or subfolder instead">+ New Folder</button>
+            <button type="button" id="smartSortConfirmMoveBtn" class="btn btn-primary btn-xs" title="Move this link into the highlighted Inbox folder or subfolder (OK)">Move (OK)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mode B: Create New Folder / Subfolder View -->
+      <form id="smartSortViewNew" class="hidden space-y-2.5 text-xs">
+        <div id="smartSortNewNotice" class="rounded-box bg-base-200 border border-base-300 px-2.5 py-2 text-[11px] opacity-80 leading-relaxed">
+          Create a new Inbox folder (or subfolder) and move this link into it:
+        </div>
+
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Suggested Short Folder Name</span>
+          <input id="smartSortNewNameInput" type="text" class="input input-xs input-bordered w-full" placeholder="e.g. Power Electronics" autocomplete="off" title="Short name for the new Inbox folder or subfolder" required />
+        </label>
+
+        <label class="form-control w-full">
+          <span class="label-text text-[11px] mb-1">Create Inside (Optional Subfolder Parent)</span>
+          <select id="smartSortNewParentSelect" class="select select-xs select-bordered w-full" title="Leave as Top-Level Inbox Folder, or choose an existing folder to create a nested subfolder"></select>
+        </label>
+
+        <label id="smartSortCloseTabRowNew" class="hidden flex items-center justify-between gap-2 pt-0.5 cursor-pointer" title="Close the live tab in Google Chrome after creating the folder and moving">
+          <span>Close tab in Chrome after moving</span>
+          <input id="smartSortCloseTabToggleNew" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
+        </label>
+
+        <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-base-300">
+          <button type="button" id="smartSortBackBtn" class="btn btn-ghost btn-xs" title="Go back to the recommended folders list">← Back</button>
+          <div class="flex items-center gap-1.5 ml-auto">
+            <button type="button" id="smartSortCancelNewBtn" class="btn btn-ghost btn-xs" title="Cancel without creating a folder or moving">Cancel</button>
+            <button type="submit" id="smartSortCreateMoveBtn" class="btn btn-primary btn-xs" title="Create this new Inbox folder/subfolder and move the link into it">Create &amp; Move</button>
+          </div>
+        </div>
+      </form>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

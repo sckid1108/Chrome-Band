@@ -1,0 +1,14 @@
+node_modules/
+app/dist/
+app/.build/
+app/data/
+app/.agents/
+app/.claude/
+*.sqlite
+*.sqlite-*
+*.token
+extension/*.zip
+app/resources/ai/transformers.min.js
+.env
+.DS_Store
+Thumbs.db

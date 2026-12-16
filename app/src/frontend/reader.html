@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="chromeband-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chrome-Band — Offline Reader / Diff</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="bg-base-200 text-base-content h-screen flex flex-col overflow-hidden text-sm">
+
+  <!-- Top Header -->
+  <header class="bg-base-100 border-b border-base-300 px-3.5 py-2.5 flex items-center justify-between gap-2 shrink-0">
+    <div class="flex items-center gap-2 min-w-0">
+      <img src="assets/bezel.png" alt="Chrome-Band" class="w-5 h-5 shrink-0" />
+      <div class="min-w-0">
+        <h1 id="readerTitle" class="font-bold text-sm leading-tight truncate">Offline Reader</h1>
+        <div id="readerMeta" class="text-[11px] opacity-65 truncate">Loading…</div>
+      </div>
+    </div>
+    <button type="button" id="readerCloseBtn" class="btn btn-ghost btn-xs btn-circle shrink-0" title="Close Offline Reader window (frees RAM)">✕</button>
+  </header>
+
+  <!-- Tabs & Text Controls -->
+  <div class="bg-base-100 border-b border-base-300 px-3.5 py-1.5 flex items-center justify-between gap-2 shrink-0">
+    <div class="join">
+      <button type="button" id="tabReadBtn" class="btn btn-xs btn-primary join-item" title="Read cached offline text snapshot &amp; local AI summary">📖 Reader</button>
+      <button type="button" id="tabDiffBtn" class="btn btn-xs btn-ghost join-item" title="Compare saved snapshots and summarize what changed">± Diff</button>
+    </div>
+    <div class="flex items-center gap-1">
+      <button type="button" id="markSeenBtn" class="hidden btn btn-outline btn-success btn-xs h-6 min-h-0 px-2" title="Clear the unread update badge for this URL">✓ Mark Seen</button>
+      <button type="button" id="fontDecBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Decrease reading text size">A-</button>
+      <button type="button" id="fontIncBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Increase reading text size">A+</button>
+      <button type="button" id="refreshSnapBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Capture a fresh offline snapshot now">↻</button>
+    </div>
+  </div>
+
+  <!-- Scrollable Reader / Diff Body -->
+  <main id="readerBody" class="flex-1 overflow-y-auto band-scroll p-3.5 space-y-3 min-h-0"></main>
+
+  <!-- Toast Stack -->
+  <div id="toastStack" class="toast toast-bottom toast-end z-50 p-3 pointer-events-none"></div>
+
+  <!-- Footer Action Bar + Lower-Right Window Resize Grip (up to 100% larger) -->
+  <footer class="bg-base-100 border-t border-base-300 pl-3.5 pr-1 py-1.5 flex items-center justify-between gap-2 shrink-0">
+    <div class="flex items-center gap-1.5">
+      <button type="button" id="copyBtn" class="btn btn-ghost btn-xs" title="Copy clean readable text to clipboard">📋 Copy</button>
+      <span id="sizePctBadge" class="badge badge-ghost badge-xs font-mono opacity-65" title="Current window scale (draggable up to 200% / 100% larger; double-click grip to reset)">100%</span>
+    </div>
+
+    <div class="flex items-center gap-1.5 shrink-0">
+      <button type="button" id="livePreviewBtn" class="btn btn-outline btn-primary btn-xs" title="Open live webpage in a lightweight TinyJS child WebView2 window (bypasses iframe blocks &amp; frees RAM on close)">🌐 Live Preview</button>
+      <button type="button" id="openChromeBtn" class="btn btn-primary btn-xs" title="Open this link in Google Chrome">Chrome</button>
+      <button
+        id="readerResizeGrip"
+        type="button"
+        class="w-5 h-5 flex items-end justify-end p-0.5 text-base-content/45 hover:text-primary cursor-nwse-resize transition-colors ml-0.5"
+        title="Drag to resize Offline Reader / Diff window up to 100% larger (double-click to reset to default size)"
+        aria-label="Resize Reader window"
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 pointer-events-none" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <path d="M14 6L6 14" />
+          <path d="M14 10L10 14" />
+          <path d="M14 13.5L13.5 14" />
+        </svg>
+      </button>
+    </div>
+  </footer>
+
+  <script type="module" src="reader.js"></script>
+</body>
+</html>
