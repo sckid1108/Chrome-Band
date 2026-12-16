@@ -8,6 +8,15 @@ let currentTab = null;
 let capturedHighlight = '';
 let lastDebugSnapshot = null;
 let aiAvailability = { status: 'unavailable', detail: '' };
+let pendingStashOp = null;
+let pendingSessionOp = null;
+
+function generatePopupOpId(prefix = 'op') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function showFeedback(message, isError = false) {
   const el = $('feedback');
@@ -274,17 +283,31 @@ async function handleStash(closeTab) {
       if (pText) pText.textContent = generatedSummary;
     }
 
+    const note = $('noteInput').value.trim();
+    const tags = $('tagsInput').value.trim();
+    const opKey = JSON.stringify([currentTab?.id ?? '', currentTab?.url ?? '', note, tags, capturedHighlight, generatedSummary]);
+    if (!pendingStashOp || pendingStashOp.key !== opKey) {
+      pendingStashOp = { key: opKey, opId: generatePopupOpId('stash') };
+    }
     const res = await chrome.runtime.sendMessage({
       type: 'popup.stashActiveTab',
+      opId: pendingStashOp.opId,
       closeTab,
-      note: $('noteInput').value.trim(),
-      tags: $('tagsInput').value.trim(),
+      note,
+      tags,
       highlightText: capturedHighlight,
       summary: generatedSummary,
     });
     if (!res?.ok) throw new Error(res?.error || 'Could not stash tab');
-    if (closeTab) {
+    pendingStashOp = null;
+
+    const skippedCount = res.closeResult?.skippedTabs?.length || 0;
+    const failedCount = res.closeResult?.failedTabIds?.length || 0;
+    if (closeTab && skippedCount === 0 && failedCount === 0) {
       window.close();
+    } else if (closeTab && (skippedCount > 0 || failedCount > 0)) {
+      const reasons = (res.closeResult?.skippedTabs || []).map((s) => s.reason).filter(Boolean).join(', ');
+      showFeedback(`Saved to Inbox, but tab stayed open${reasons ? ` (${reasons})` : ''}.`, false);
     } else {
       showFeedback(generatedSummary ? 'Saved with local AI summary!' : 'Saved to Chrome-Band Tab Inbox!');
     }
@@ -300,20 +323,33 @@ $('stashCloseBtn').addEventListener('click', () => handleStash(true));
 $('stashKeepBtn').addEventListener('click', () => handleStash(false));
 
 async function handleSaveSession({ closeTabs = false, onlyGroupId = null }) {
-  const defaultName =
-    onlyGroupId != null
-      ? currentTab?.groupTitle || 'Tab Group Session'
-      : `Window ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const opKey = `${currentTab?.windowId ?? ''}:${onlyGroupId ?? 'win'}`;
+  if (!pendingSessionOp || pendingSessionOp.key !== opKey) {
+    const defaultName =
+      onlyGroupId != null
+        ? currentTab?.groupTitle || 'Tab Group Session'
+        : `Window ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    pendingSessionOp = { key: opKey, opId: generatePopupOpId('sess'), name: defaultName };
+  }
   try {
     const res = await chrome.runtime.sendMessage({
       type: 'popup.saveWindowSession',
-      name: defaultName,
+      opId: pendingSessionOp.opId,
+      name: pendingSessionOp.name,
       closeTabs,
       onlyGroupId,
     });
     if (!res?.ok) throw new Error(res?.error || 'Could not save session');
-    showFeedback(`Saved ${res.count} tabs to Sessions!`);
-    if (closeTabs) setTimeout(() => window.close(), 500);
+    pendingSessionOp = null;
+    const closedCount = res.closeResult?.closed || 0;
+    const skippedCount = res.closeResult?.skippedTabs?.length || 0;
+    const failedCount = res.closeResult?.failedTabIds?.length || 0;
+    if (closeTabs && (skippedCount > 0 || failedCount > 0)) {
+      showFeedback(`Saved ${res.count} tabs (closed ${closedCount}, kept ${skippedCount + failedCount}).`);
+    } else {
+      showFeedback(`Saved ${res.count} tabs to Sessions!`);
+      if (closeTabs) setTimeout(() => window.close(), 500);
+    }
   } catch (err) {
     showFeedback(err.message, true);
   }

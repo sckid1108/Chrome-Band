@@ -707,13 +707,17 @@ function formatIntervalLabel(mins) {
   return `${Math.round(m / 10080)}w`;
 }
 
+export function isScannerEntryBroken(e) {
+  return !!e && (e.watch_status === 'error' || e.health_status === 'error');
+}
+
 export function renderScannerView(entries, { filter = 'all', search = '', bridgePort = 47821 } = {}) {
   const q = (search || '').trim().toLowerCase();
   const list = (entries || []).filter((e) => {
     if (filter === 'updated' && e.watch_status !== 'updated') return false;
     if (filter === 'snoozed' && e.watch_status !== 'snoozed' && !e.snooze_until) return false;
     if (filter === 'watching' && !e.enabled) return false;
-    if (filter === 'error' && e.watch_status !== 'error' && e.health_status !== 'error') return false;
+    if (filter === 'error' && !isScannerEntryBroken(e)) return false;
     if (!q) return true;
     return (
       (e.title || '').toLowerCase().includes(q) ||
@@ -752,7 +756,7 @@ export function renderScannerView(entries, { filter = 'all', search = '', bridge
         ? `<span class="badge badge-xs badge-warning badge-soft" title="Resurfaces ${esc(formatSnoozeTime(e.snooze_until))}">⏰ ${esc(formatSnoozeTime(e.snooze_until))}</span>`
         : '';
       const healthBadge =
-        e.watch_status === 'error' || e.health_status === 'error'
+        isScannerEntryBroken(e)
           ? `<span class="badge badge-xs badge-error badge-soft" title="${esc(e.link_health_detail || e.health_detail || 'Broken link')}">${esc(e.link_health_detail || e.health_detail || 'Error')}</span>`
           : e.health_detail
             ? `<span class="text-[10px] opacity-55 truncate max-w-[100px]" title="${esc(e.health_detail)}">${esc(e.health_detail)}</span>`
@@ -780,7 +784,7 @@ export function renderScannerView(entries, { filter = 'all', search = '', bridge
           : '';
 
       return `
-        <article class="card bg-base-100 border ${e.watch_status === 'updated' ? 'border-success/50' : e.watch_status === 'snoozed' ? 'border-warning/45' : e.watch_status === 'error' ? 'border-error/45' : 'border-base-300'} shadow-xs">
+        <article class="card bg-base-100 border ${e.watch_status === 'updated' ? 'border-success/50' : e.watch_status === 'snoozed' ? 'border-warning/45' : isScannerEntryBroken(e) ? 'border-error/45' : 'border-base-300'} shadow-xs">
           <div class="p-2.5 flex flex-col gap-1">
             <div class="flex items-start gap-2">
               <div class="pt-0.5">${renderFavicon(e.fav_icon_url, e.domain || e.url, bridgePort)}</div>

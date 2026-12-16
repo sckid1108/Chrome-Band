@@ -271,11 +271,14 @@ async function loadItem({ itemId, tab = 'reader', autoSummarize = false }) {
     if (data.snapshots.length === 0 && /^https?:\/\//i.test(data.item.url)) {
       $('readerBody').innerHTML = `<div class="p-5 text-center text-xs opacity-70">Capturing offline readable snapshot…</div>`;
       try {
-        const cap = await tiny.api.call('captureItemSnapshot', { itemId });
+        const cap = await tiny.api.call('captureItemSnapshot', { itemId, background: true });
         if (myGen !== loadGen || activeData?.item?.id !== itemId) return;
         activeData.snapshots = cap.snapshots || [];
         $('readerMeta').textContent = `${data.item.domain || data.item.url} · ${activeData.snapshots.length} snapshot(s)`;
         renderBody();
+        if (cap?.skippedOffline && activeData.snapshots.length === 0) {
+          showToast('Offline Mode active — click ↻ to capture when ready', 'warning');
+        }
       } catch (err) {
         if (myGen !== loadGen || activeData?.item?.id !== itemId) return;
         $('readerBody').innerHTML = `<div class="p-3.5 rounded-box bg-error/10 text-error text-xs">Could not fetch live page (${esc(err?.message || err)}).</div>`;
@@ -387,12 +390,16 @@ $('refreshSnapBtn')?.addEventListener('click', async () => {
   const targetId = activeData.item.id;
   showToast('Refreshing offline snapshot…', 'warning');
   try {
-    const cap = await tiny.api.call('captureItemSnapshot', { itemId: targetId });
+    const cap = await tiny.api.call('captureItemSnapshot', { itemId: targetId, background: false });
     if (myGen !== loadGen || activeData?.item?.id !== targetId) return;
     activeData.snapshots = cap.snapshots || [];
     $('readerMeta').textContent = `${activeData.item.domain || activeData.item.url} · ${activeData.snapshots.length} snapshot(s)`;
     renderBody();
-    showToast(cap.changed ? 'Fresh snapshot archived!' : 'Snapshot already up to date');
+    if (cap?.skippedOffline) {
+      showToast('Offline Mode is enabled — network fetch blocked', 'warning');
+    } else {
+      showToast(cap.changed ? 'Fresh snapshot archived!' : 'Snapshot already up to date');
+    }
   } catch (err) {
     if (myGen !== loadGen || activeData?.item?.id !== targetId) return;
     showToast(`Refresh failed: ${err?.message || err}`, 'error');

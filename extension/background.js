@@ -15,7 +15,128 @@ let activeBookmarkRpcDepth = 0;
 let bookmarkDirtyDuringRpc = false;
 const ownMutatedBookmarkIds = new Set();
 const restoreOperations = new Map();
+const activeRestoreOpIds = new Set();
+const RESTORE_STORAGE_KEY = 'cb_restore_ops_v1';
 let lastAutoConnectAttempt = 0;
+
+function matchOpenTabUrl(tabUrl, targetUrl) {
+  const a = String(tabUrl || '').trim();
+  const b = String(targetUrl || '').trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  // H07: Never collapse non-empty SPA hash routes (#/a vs #/b or /app#/x vs /app).
+  // Only treat trailing bare '#' as equivalent.
+  return a.replace(/#$/, '') === b.replace(/#$/, '');
+}
+
+async function readResponseTextBounded(res, maxBytes = 2 * 1024 * 1024) {
+  const contentLen = Number(res.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    try {
+      await res.body?.cancel?.();
+    } catch {
+      // ignore cancel errors
+    }
+    throw new Error(`Response exceeded ${maxBytes} byte limit`);
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+        totalBytes += bytes.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Response exceeded ${maxBytes} byte limit`);
+        }
+        chunks.push(bytes);
+      }
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // ignore
+      }
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+  }
+
+  const text = await res.text();
+  const byteLen = new TextEncoder().encode(text).byteLength;
+  if (byteLen > maxBytes) {
+    throw new Error(`Response exceeded ${maxBytes} byte limit`);
+  }
+  return text;
+}
+
+async function loadAllRestoreOpStates() {
+  try {
+    const store = chrome.storage?.session || chrome.storage?.local;
+    if (!store) return {};
+    const data = await store.get({ [RESTORE_STORAGE_KEY]: {} });
+    const raw = data?.[RESTORE_STORAGE_KEY];
+    return raw && typeof raw === 'object' ? { ...raw } : {};
+  } catch {
+    return {};
+  }
+}
+
+async function loadRestoreOpState(opId) {
+  if (restoreOperations.has(opId)) return restoreOperations.get(opId);
+  const all = await loadAllRestoreOpStates();
+  const saved = all[opId];
+  if (!saved || typeof saved !== 'object') return null;
+  const hydrated = {
+    completedIndices: new Set(Array.isArray(saved.completedIndices) ? saved.completedIndices : []),
+    windowIdByKey: new Map(Object.entries(saved.windowIdByKey || {})),
+    tabIdsByIndex: new Map(
+      Object.entries(saved.tabIdsByIndex || {}).map(([k, v]) => [Number(k), Number(v)])
+    ),
+    groupIdsByKey: new Map(Object.entries(saved.groupIdsByKey || {})),
+    createdAt: Number(saved.createdAt || Date.now()),
+  };
+  restoreOperations.set(opId, hydrated);
+  return hydrated;
+}
+
+async function persistRestoreOpState(opId, opState) {
+  restoreOperations.set(opId, opState);
+  if (restoreOperations.size > 20) {
+    const oldest = restoreOperations.keys().next().value;
+    restoreOperations.delete(oldest);
+  }
+  try {
+    const store = chrome.storage?.session || chrome.storage?.local;
+    if (!store) return;
+    const all = await loadAllRestoreOpStates();
+    all[opId] = {
+      completedIndices: Array.from(opState.completedIndices),
+      windowIdByKey: Object.fromEntries(opState.windowIdByKey.entries()),
+      tabIdsByIndex: Object.fromEntries(opState.tabIdsByIndex.entries()),
+      groupIdsByKey: Object.fromEntries(opState.groupIdsByKey.entries()),
+      createdAt: opState.createdAt || Date.now(),
+    };
+    const entries = Object.entries(all).sort((a, b) => Number(a[1]?.createdAt || 0) - Number(b[1]?.createdAt || 0));
+    while (entries.length > 20) {
+      const [dropKey] = entries.shift();
+      delete all[dropKey];
+    }
+    await store.set({ [RESTORE_STORAGE_KEY]: all });
+  } catch {
+    // non-fatal if storage quota or session storage unavailable
+  }
+}
 
 function isStorableUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
@@ -648,10 +769,26 @@ async function safeCloseVerifiedTabs(expectedTabs = []) {
       skippedTabs.push({ id: tabId, reason: 'audible' });
       continue;
     }
-    const currentUrl = String(live.url || live.pendingUrl || '').trim();
-    if (exp.url && currentUrl !== String(exp.url).trim()) {
-      skippedTabs.push({ id: tabId, reason: 'navigated' });
-      continue;
+    const currentUrl = String(live.pendingUrl || live.url || '').trim();
+    if (exp.url) {
+      const expectedUrl = String(exp.url).trim();
+      if ((live.pendingUrl && String(live.pendingUrl).trim() !== expectedUrl) || currentUrl !== expectedUrl) {
+        skippedTabs.push({ id: tabId, reason: 'navigated' });
+        continue;
+      }
+    }
+    if (exp.keeperId != null) {
+      let keeper = null;
+      try {
+        keeper = await chrome.tabs.get(Number(exp.keeperId));
+      } catch {
+        keeper = null;
+      }
+      const keeperUrl = keeper ? String(keeper.pendingUrl || keeper.url || '').trim() : '';
+      if (!keeper || (exp.url && keeperUrl !== String(exp.url).trim())) {
+        skippedTabs.push({ id: tabId, reason: 'keeper-missing' });
+        continue;
+      }
     }
     try {
       await chrome.tabs.remove(tabId);
@@ -732,114 +869,148 @@ async function handleRpcCall({ id, action, payload }) {
           result = { operationId: opId, requested: 0, opened: 0, restored: 0, skipped: 0, failed: 0, failures: [] };
           break;
         }
-
-        // Track progress per operationId so retries resume ONLY missing entries (R10)
-        let opState = restoreOperations.get(opId);
-        if (!opState) {
-          opState = { completedIndices: new Set(), windowIdByKey: new Map(), createdAt: Date.now() };
-          restoreOperations.set(opId, opState);
-          if (restoreOperations.size > 20) {
-            const oldest = restoreOperations.keys().next().value;
-            restoreOperations.delete(oldest);
-          }
+        if (activeRestoreOpIds.has(opId)) {
+          throw new Error('Restore is already in progress for this operation');
         }
+        activeRestoreOpIds.add(opId);
 
-        // Group indexed tabs by window_key
-        const byWindow = new Map();
-        tabs.forEach((t, globalIdx) => {
-          const wk = t.window_key || t.windowKey || 'win_0';
-          if (!byWindow.has(wk)) byWindow.set(wk, []);
-          byWindow.get(wk).push({ meta: t, globalIdx });
-        });
-
-        let opened = 0;
-        let skipped = 0;
-        let failed = 0;
-        const failures = [];
-
-        for (const [wk, winEntries] of byWindow.entries()) {
-          let targetWindowId = opState.windowIdByKey.get(wk) || null;
-          const createdTabs = [];
-
-          for (const entry of winEntries) {
-            if (opState.completedIndices.has(entry.globalIdx)) {
-              skipped++;
-              continue;
-            }
-            const item = entry.meta;
-            try {
-              let tabObj = null;
-              if (payload.openInNewWindow !== false && targetWindowId == null) {
-                const win = await chrome.windows.create({ url: item.url, focused: true });
-                targetWindowId = win.id;
-                opState.windowIdByKey.set(wk, targetWindowId);
-                tabObj = win.tabs?.[0] || null;
-                if (tabObj && item.pinned) {
-                  await chrome.tabs.update(tabObj.id, { pinned: true }).catch(() => {});
-                }
-              } else {
-                tabObj = await chrome.tabs.create({
-                  windowId: targetWindowId ?? undefined,
-                  url: item.url,
-                  pinned: !!item.pinned,
-                  active: false,
-                });
-                if (targetWindowId == null && tabObj?.windowId != null) {
-                  targetWindowId = tabObj.windowId;
-                  opState.windowIdByKey.set(wk, targetWindowId);
-                }
-              }
-              if (tabObj) {
-                opState.completedIndices.add(entry.globalIdx);
-                createdTabs.push({ tab: tabObj, meta: item });
-                opened++;
-              } else {
-                failed++;
-                failures.push({ url: item.url, error: 'Chrome did not return created tab' });
-              }
-            } catch (err) {
-              failed++;
-              failures.push({ url: item.url, error: String(err?.message || err) });
-            }
+        try {
+          // Track durable progress per operationId in chrome.storage.session so retries/SW restarts resume ONLY missing entries (M01/R10)
+          let opState = await loadRestoreOpState(opId);
+          if (!opState) {
+            opState = {
+              completedIndices: new Set(),
+              windowIdByKey: new Map(),
+              tabIdsByIndex: new Map(),
+              groupIdsByKey: new Map(),
+              createdAt: Date.now(),
+            };
+            await persistRestoreOpState(opId, opState);
           }
 
-          // Reconstruct Chrome Tab Groups using persisted group_key (preserving distinct unnamed same-color groups — R11)
-          if (chrome.tabs.group && chrome.tabGroups && createdTabs.length > 0) {
-            const groupBuckets = new Map();
-            for (const entry of createdTabs) {
-              const gKey = entry.meta.group_key || entry.meta.groupKey || '';
-              const gTitle = entry.meta.group_title || entry.meta.groupTitle || '';
-              const gColor = entry.meta.group_color || entry.meta.groupColor || '';
-              if (!gKey && !gTitle && !gColor) continue;
-              const bucketKey = gKey || `${gTitle}::${gColor}`;
-              if (!groupBuckets.has(bucketKey)) groupBuckets.set(bucketKey, { title: gTitle, color: gColor, tabIds: [] });
-              groupBuckets.get(bucketKey).tabIds.push(entry.tab.id);
+          // Group indexed tabs by window_key
+          const byWindow = new Map();
+          tabs.forEach((t, globalIdx) => {
+            const wk = t.window_key || t.windowKey || 'win_0';
+            if (!byWindow.has(wk)) byWindow.set(wk, []);
+            byWindow.get(wk).push({ meta: t, globalIdx });
+          });
+
+          let opened = 0;
+          let skipped = 0;
+          let failed = 0;
+          const failures = [];
+
+          for (const [wk, winEntries] of byWindow.entries()) {
+            let targetWindowId = opState.windowIdByKey.get(wk) ?? null;
+            if (targetWindowId != null) {
+              const existingWin = await chrome.windows.get(targetWindowId).catch(() => null);
+              if (!existingWin) {
+                targetWindowId = null;
+                opState.windowIdByKey.delete(wk);
+              }
             }
-            for (const bucket of groupBuckets.values()) {
+            const createdTabs = [];
+
+            for (const entry of winEntries) {
+              if (opState.completedIndices.has(entry.globalIdx)) {
+                skipped++;
+                continue;
+              }
+              const item = entry.meta;
               try {
-                const gid = await chrome.tabs.group({
-                  tabIds: bucket.tabIds,
-                  createProperties: targetWindowId ? { windowId: targetWindowId } : undefined,
-                });
-                await chrome.tabGroups.update(gid, {
-                  title: bucket.title,
-                  color: bucket.color || 'grey',
-                });
-              } catch {
-                // ignore grouping failure on pinned tabs
+                let tabObj = null;
+                if (payload.openInNewWindow !== false && targetWindowId == null) {
+                  const win = await chrome.windows.create({ url: item.url, focused: true });
+                  targetWindowId = win.id;
+                  opState.windowIdByKey.set(wk, targetWindowId);
+                  tabObj = win.tabs?.[0] || null;
+                  if (tabObj && item.pinned) {
+                    await chrome.tabs.update(tabObj.id, { pinned: true }).catch(() => {});
+                  }
+                } else {
+                  tabObj = await chrome.tabs.create({
+                    windowId: targetWindowId ?? undefined,
+                    url: item.url,
+                    pinned: !!item.pinned,
+                    active: false,
+                  });
+                  if (targetWindowId == null && tabObj?.windowId != null) {
+                    targetWindowId = tabObj.windowId;
+                    opState.windowIdByKey.set(wk, targetWindowId);
+                  }
+                }
+                if (tabObj) {
+                  opState.completedIndices.add(entry.globalIdx);
+                  opState.tabIdsByIndex.set(entry.globalIdx, tabObj.id);
+                  await persistRestoreOpState(opId, opState);
+                  createdTabs.push({ tab: tabObj, meta: item });
+                  opened++;
+                } else {
+                  failed++;
+                  failures.push({ url: item.url, error: 'Chrome did not return created tab' });
+                }
+              } catch (err) {
+                failed++;
+                failures.push({ url: item.url, error: String(err?.message || err) });
               }
             }
+
+            // Reconstruct Chrome Tab Groups across BOTH prior and newly restored tabs in this window (M01/R11)
+            if (chrome.tabs.group && chrome.tabGroups && (createdTabs.length > 0 || opState.tabIdsByIndex.size > 0)) {
+              const groupBuckets = new Map();
+              for (const entry of winEntries) {
+                const tabId = opState.tabIdsByIndex.get(entry.globalIdx);
+                if (tabId == null) continue;
+                const gKey = entry.meta.group_key || entry.meta.groupKey || '';
+                const gTitle = entry.meta.group_title || entry.meta.groupTitle || '';
+                const gColor = entry.meta.group_color || entry.meta.groupColor || '';
+                if (!gKey && !gTitle && !gColor) continue;
+                const liveTab = await chrome.tabs.get(tabId).catch(() => null);
+                if (!liveTab || liveTab.pinned) continue;
+                if (targetWindowId != null && liveTab.windowId !== targetWindowId) continue;
+                const bucketKey = `${wk}::${gKey || `${gTitle}::${gColor}`}`;
+                if (!groupBuckets.has(bucketKey)) groupBuckets.set(bucketKey, { title: gTitle, color: gColor, tabIds: [] });
+                groupBuckets.get(bucketKey).tabIds.push(tabId);
+              }
+              for (const [bucketKey, bucket] of groupBuckets.entries()) {
+                if (bucket.tabIds.length === 0) continue;
+                try {
+                  let existingGroupId = opState.groupIdsByKey.get(bucketKey);
+                  if (existingGroupId != null) {
+                    const existingGrp = await chrome.tabGroups.get(existingGroupId).catch(() => null);
+                    if (!existingGrp) existingGroupId = null;
+                  }
+                  const gid = existingGroupId != null
+                    ? await chrome.tabs.group({ groupId: existingGroupId, tabIds: bucket.tabIds })
+                    : await chrome.tabs.group({
+                        tabIds: bucket.tabIds,
+                        createProperties: targetWindowId ? { windowId: targetWindowId } : undefined,
+                      });
+                  opState.groupIdsByKey.set(bucketKey, gid);
+                  await chrome.tabGroups.update(gid, {
+                    title: bucket.title,
+                    color: bucket.color || 'grey',
+                  });
+                } catch {
+                  // ignore grouping failure on pinned/closed tabs
+                }
+              }
+              await persistRestoreOpState(opId, opState);
+            }
           }
+          result = {
+            operationId: opId,
+            requested: tabs.length,
+            opened,
+            restored: opened,
+            skipped,
+            failed,
+            failures,
+          };
+        } finally {
+          activeRestoreOpIds.delete(opId);
         }
-        result = {
-          operationId: opId,
-          requested: tabs.length,
-          opened,
-          restored: opened,
-          skipped,
-          failed,
-          failures,
-        };
         break;
       }
       case 'bookmarks.getTree': {
@@ -902,43 +1073,75 @@ async function handleRpcCall({ id, action, payload }) {
         break;
       }
       case 'scanner.fetchPage': {
-        const targetUrl = String(payload.url || '');
+        const targetUrl = String(payload.url || '').trim();
         const selector = String(payload.cssSelector || '').trim();
+        const timeoutMs = Math.min(30000, Math.max(1000, Number(payload.timeoutMs) || 10000));
+        const maxBytes = Math.min(5 * 1024 * 1024, Math.max(65536, Number(payload.maxBytes) || 2 * 1024 * 1024));
         let text = '';
         let via = 'fetch';
 
-        // Prefer live DOM of an already-open matching tab (handles SPAs + auth-walled pages!)
+        // Prefer live DOM of an already-open exact-URL matching tab (handles SPAs + auth-walled pages without collapsing hash routes — H07)
         if (payload.useOpenTab && targetUrl) {
           const allTabs = await chrome.tabs.query({});
-          const match = allTabs.find((t) => t.url && t.url.split('#')[0] === targetUrl.split('#')[0]);
+          const match = allTabs.find((t) => t.url && matchOpenTabUrl(t.url, targetUrl));
           if (match?.id) {
             try {
               const resArr = await chrome.scripting.executeScript({
                 target: { tabId: match.id },
                 args: [selector],
                 func: (sel) => {
-                  const root = sel
-                    ? document.querySelector(sel)
-                    : (document.querySelector('article, main, [role="main"]') || document.body);
-                  if (!root) return '';
+                  if (sel) {
+                    const targetEl = document.querySelector(sel);
+                    if (!targetEl) return { matched: false, text: '' };
+                    const clone = targetEl.cloneNode(true);
+                    for (const n of clone.querySelectorAll('script, style, noscript, nav, footer, aside, iframe, svg')) {
+                      n.remove();
+                    }
+                    return {
+                      matched: true,
+                      text: (clone.innerText || clone.textContent || '')
+                        .replace(/[ \t]+/g, ' ')
+                        .replace(/\n{3,}/g, '\n\n')
+                        .trim()
+                        .slice(0, 16000),
+                    };
+                  }
+                  const root = document.querySelector('article, main, [role="main"]') || document.body;
+                  if (!root) return { matched: false, text: '' };
                   const clone = root.cloneNode(true);
                   for (const n of clone.querySelectorAll('script, style, noscript, nav, footer, aside, iframe, svg')) {
                     n.remove();
                   }
-                  return (clone.innerText || clone.textContent || '')
-                    .replace(/[ \t]+/g, ' ')
-                    .replace(/\n{3,}/g, '\n\n')
-                    .trim()
-                    .slice(0, 16000);
+                  return {
+                    matched: true,
+                    text: (clone.innerText || clone.textContent || '')
+                      .replace(/[ \t]+/g, ' ')
+                      .replace(/\n{3,}/g, '\n\n')
+                      .trim()
+                      .slice(0, 16000),
+                  };
                 },
               });
-              const liveText = resArr?.[0]?.result || '';
+              const liveRes = resArr?.[0]?.result;
+              if (selector && liveRes && !liveRes.matched) {
+                // H07: Strict selector mode — do NOT fall back to full page text
+                result = {
+                  ok: false,
+                  status: 200,
+                  text: '',
+                  via: 'open-tab',
+                  selectorMatched: false,
+                  error: `CSS selector "${selector}" did not match any element in open tab`,
+                };
+                break;
+              }
+              const liveText = liveRes?.text || '';
               if (liveText) {
                 text = liveText;
                 via = 'open-tab';
               }
             } catch {
-              // Fall back to extension fetch
+              // Fall back to extension fetch when no selector is required
             }
           }
         }
@@ -949,29 +1152,47 @@ async function handleRpcCall({ id, action, payload }) {
         }
 
         if (!text && targetUrl) {
-          const r = await fetch(targetUrl, { credentials: 'include' });
-          const html = await r.text();
-          text = html
-            .replace(/<!--[\s\S]*?-->/g, ' ')
-            .replace(/<(script|style|noscript|svg|head|nav|footer|aside|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, ' ')
-            .replace(/<\/(?:p|div|li|tr|h[1-6]|section|blockquote)>/gi, '\n')
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' ')
-            .replace(/&nbsp;/gi, ' ')
-            .replace(/&amp;/gi, '&')
-            .replace(/&lt;/gi, '<')
-            .replace(/&gt;/gi, '>')
-            .replace(/&quot;/gi, '"')
-            .replace(/&#39;|&apos;/gi, "'")
-            .replace(/[ \t]+/g, ' ')
-            .replace(/\n{3,}/g, '\n\n')
-            .trim()
-            .slice(0, 16000);
-          result = { ok: r.ok, status: r.status, text, via };
+          if (selector) {
+            // H07: Never fall back to whole-page stripped text when a CSS selector was configured
+            result = {
+              ok: false,
+              status: 422,
+              text: '',
+              via: 'fetch',
+              selectorMatched: false,
+              error: `CSS selector "${selector}" requires a matching DOM element`,
+            };
+            break;
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const r = await fetch(targetUrl, { credentials: 'include', signal: controller.signal });
+            const html = await readResponseTextBounded(r, maxBytes);
+            text = html
+              .replace(/<!--[\s\S]*?-->/g, ' ')
+              .replace(/<(script|style|noscript|svg|head|nav|footer|aside|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, ' ')
+              .replace(/<\/(?:p|div|li|tr|h[1-6]|section|blockquote)>/gi, '\n')
+              .replace(/<br\s*\/?>/gi, '\n')
+              .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' ')
+              .replace(/&nbsp;/gi, ' ')
+              .replace(/&amp;/gi, '&')
+              .replace(/&lt;/gi, '<')
+              .replace(/&gt;/gi, '>')
+              .replace(/&quot;/gi, '"')
+              .replace(/&#39;|&apos;/gi, "'")
+              .replace(/[ \t]+/g, ' ')
+              .replace(/\n{3,}/g, '\n\n')
+              .trim()
+              .slice(0, 16000);
+            result = { ok: r.ok, status: r.status, text, via };
+          } finally {
+            clearTimeout(timer);
+          }
           break;
         }
 
-        result = { ok: !!text, status: 200, text, via };
+        result = { ok: !!text, status: 200, text, via, selectorMatched: !!text };
         break;
       }
       case 'scanner.startElementPicker': {
@@ -979,7 +1200,7 @@ async function handleRpcCall({ id, action, payload }) {
         let tab = null;
         if (targetUrl) {
           const allTabs = await chrome.tabs.query({});
-          tab = allTabs.find((t) => t.url && t.url.split('#')[0] === targetUrl.split('#')[0]) || null;
+          tab = allTabs.find((t) => t.url && matchOpenTabUrl(t.url, targetUrl)) || null;
           if (!tab) {
             tab = await chrome.tabs.create({ url: targetUrl, active: true });
             // Wait briefly for initial load
@@ -1020,7 +1241,7 @@ async function handleRpcCall({ id, action, payload }) {
               gap: '10px',
               pointerEvents: 'none',
             });
-            banner.innerHTML = '<span>🎯 Chrome-Band Picker — Click any element to watch (Esc to cancel)</span><code id="__cb_picker_sel" style="background:rgba(0,0,0,0.28);padding:2px 6px;border-radius:4px;font-weight:400">hover…</code>';
+            banner.innerHTML = '<span>Chrome-Band Element Picker — Click any element to watch (Esc to cancel)</span><code id="__cb_picker_sel" style="background:rgba(0,0,0,0.28);padding:2px 6px;border-radius:4px;font-weight:400">hover…</code>';
             document.documentElement.appendChild(banner);
 
             const highlight = document.createElement('div');

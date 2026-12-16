@@ -208,9 +208,11 @@ async function ensureInitialized(app) {
         }
       },
       onItemsStashed: (items) => {
+        // H04: Never schedule automatic background fetches when offline mode is enabled!
+        if (db.getSetting('offline_no_background_network', 'false') === 'true') return;
         for (const it of items || []) {
           if (it?.id && /^https?:\/\//i.test(it.url || '')) {
-            scanner?.captureOfflineSnapshot(it.id).catch(() => {});
+            scanner?.captureOfflineSnapshot(it.id, { background: true }).catch(() => {});
           }
         }
       },
@@ -387,6 +389,8 @@ async function getScopedState(scopes = ['all']) {
     patch.scannerEntries = db.listScannerEntries();
     patch.staleTabCount = scanner ? scanner.getStaleTabs().length : 0;
     patch.scannerMetrics = scanner ? scanner.getMetrics() : { overdueCount: 0, maxLatenessMs: 0, activeScans: 0 };
+    // M03: Also include compact status updates so other views' dots stay current without full reloads
+    patch.itemStatuses = db._all('SELECT id, watch_status, health_status, snooze_until FROM items');
   }
   if (scopeSet.has('tags')) {
     patch.tags = db.listTags();
@@ -534,45 +538,78 @@ export const api = {
         })
         .catch((err) => ({ closedTabIds: [], failedTabIds: [tabId], error: String(err?.message || err) }));
     }
-    // Capture a background offline snapshot strictly outside the commit (R01)
+    // Capture a background offline snapshot strictly outside the commit & respecting offline mode (R01 + H04)
     if (res?.item?.id && /^https?:\/\//i.test(liveTab.url) && db.getSetting('offline_no_background_network', 'false') !== 'true') {
-      scanner?.captureOfflineSnapshot(res.item.id).catch(() => {});
+      scanner?.captureOfflineSnapshot(res.item.id, { background: true }).catch(() => {});
     }
     app.push('data-changed', { scope: 'inbox', at: Date.now() });
     return { ...res, closeResult };
   },
 
-  // R05: Preview exact-URL duplicate candidates (always protecting pinned and active tabs)
+  // R05 + H06: Preview exact-URL duplicate candidates with keeperId, snapshotGen & connectionEpoch
   async previewDedupeLiveTabs(_params, app) {
     await ensureInitialized(app);
-    const tabs = bridge.getLiveState().tabs || [];
-    const seenExact = new Set();
+    const live = bridge.getLiveState();
+    const tabs = live.tabs || [];
+    const keeperByExactUrl = new Map();
     const candidates = [];
-    // Keep pinned and active tabs first so they are never selected for closing.
+    // Keep pinned and active tabs first so they become keepers and are never selected for closing.
     const ordered = [...tabs].sort((a, b) => (b.pinned - a.pinned) || (b.active - a.active) || (a.index - b.index));
     for (const t of ordered) {
       const exactUrl = String(t.url || '').trim();
       if (!exactUrl || !isStorableUrl(exactUrl)) continue;
-      if (seenExact.has(exactUrl)) {
+      if (keeperByExactUrl.has(exactUrl)) {
         if (!t.pinned && !t.active) {
-          candidates.push({ id: t.id, title: t.title, url: exactUrl, windowId: t.windowId });
+          candidates.push({
+            id: t.id,
+            title: t.title,
+            url: exactUrl,
+            windowId: t.windowId,
+            keeperId: keeperByExactUrl.get(exactUrl),
+          });
         }
       } else {
-        seenExact.add(exactUrl);
+        keeperByExactUrl.set(exactUrl, t.id);
       }
     }
-    return { count: candidates.length, tabs: candidates };
+    return {
+      snapshotGen: live.snapshotGen || 0,
+      connectionEpoch: live.connectionEpoch || 0,
+      count: candidates.length,
+      tabs: candidates,
+      candidates,
+    };
   },
 
-  async dedupeLiveTabs(_params, app) {
+  // H06: Execute ONLY the confirmed intersection with current Chrome state — never expand the set!
+  async dedupeLiveTabs({ confirmedCandidates = null, connectionEpoch = null } = {}, app) {
     await ensureInitialized(app);
-    const preview = await api.previewDedupeLiveTabs({}, app);
-    if (preview.tabs.length === 0) {
+    const live = bridge.getLiveState();
+    if (!live.connected) throw new Error('Chrome extension is not connected');
+    if (connectionEpoch != null && Number(connectionEpoch) !== Number(live.connectionEpoch || 0)) {
+      throw new Error('Chrome connection changed since duplicate preview — please preview again');
+    }
+
+    let targets;
+    if (Array.isArray(confirmedCandidates)) {
+      const liveById = new Map((live.tabs || []).map((t) => [t.id, t]));
+      targets = confirmedCandidates.filter((c) => {
+        const cur = liveById.get(c.id);
+        const keeper = liveById.get(c.keeperId);
+        return cur && !cur.pinned && !cur.active && cur.url === c.url && keeper && keeper.url === c.url;
+      });
+    } else {
+      const preview = await api.previewDedupeLiveTabs({}, app);
+      targets = preview.candidates;
+    }
+
+    if (targets.length === 0) {
       return { requestedCount: 0, closedCount: 0, closedTabIds: [], skippedTabs: [], failedTabIds: [] };
     }
-    const expectedTabs = preview.tabs.map((t) => ({
+    const expectedTabs = targets.map((t) => ({
       id: t.id,
       url: t.url,
+      keeperId: t.keeperId,
       skipPinned: true,
       skipActive: true,
     }));
@@ -654,102 +691,58 @@ export const api = {
 
   async updateItem({ id, patch }, app) {
     await ensureInitialized(app);
-    const existing = db.getItem(id);
-    if (!existing) throw new Error('Item not found');
-    const updated = db.updateItem(id, patch);
-
-    // If this item is a Chrome Bookmark, mirror title/url/folder edits to Chrome (or coalesce pending create — R03)!
-    if (updated.space === 'bookmark') {
-      await _syncBookmarkMutationToChrome('update', existing, updated);
+    // H02/H03: Atomically commit local update + durable sync intent, then flush via serialized dispatcher!
+    const updated = db.updateBookmarkAtomicWithSync(id, patch);
+    if (updated.space === 'bookmark' && bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
-
     app.push('data-changed', { scope: updated.space, at: Date.now() });
-    return updated;
+    return db.getItem(id) || updated;
   },
 
   async deleteItem({ id }, app) {
     await ensureInitialized(app);
-    const existing = db.getItem(id);
-    if (!existing) return { deleted: false };
-
-    // Atomically removes local item AND cancels any unsent sync_queue ops for its local_id (R03)
-    db.deleteItem(id);
-
-    if (existing.space === 'bookmark' && existing.chrome_bookmark_id) {
-      const payload = { id: existing.chrome_bookmark_id };
-      if (bridge.isConnected()) {
-        await bridge
-          .callExtension('bookmarks.remove', payload)
-          .catch(() => db.enqueueSyncOp('bookmarks.remove', payload, { entityType: 'item', localId: id }));
-      } else {
-        db.enqueueSyncOp('bookmarks.remove', payload, { entityType: 'item', localId: id });
-      }
+    const res = db.deleteItemAtomicWithSync(id);
+    if (!res.deleted) return { deleted: false };
+    if (res.existing?.space === 'bookmark' && bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
-
-    app.push('data-changed', { scope: existing.space, at: Date.now() });
+    app.push('data-changed', { scope: res.existing.space, at: Date.now() });
     return { deleted: true };
   },
 
   async moveInboxToBookmarks({ id, folderId = null }, app) {
     await ensureInitialized(app);
-    const item = db.getItem(id);
-    if (!item) throw new Error('Item not found');
-    const parentRes = resolveChromeParentIdStrict(folderId);
-
-    let chromeBookmarkId = null;
-    if (bridge.isConnected() && parentRes.ok) {
-      try {
-        const created = await bridge.callExtension('bookmarks.create', {
-          parentId: parentRes.chromeId,
-          title: item.title,
-          url: item.url,
-        });
-        chromeBookmarkId = created?.id ? String(created.id) : null;
-      } catch {
-        chromeBookmarkId = null;
-      }
-    }
-
     const promoted = db.promoteInboxToBookmarkAtomic({
       itemId: id,
       folderId,
-      chromeBookmarkId,
-      enqueue: !chromeBookmarkId,
+      chromeBookmarkId: null,
+      enqueue: true,
     });
+    if (bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
+    }
     app.push('data-changed', { scope: 'all', at: Date.now() });
-    return promoted;
+    return db.getItem(id) || promoted;
   },
 
-  // ── Chrome Bookmarks CRUD (R03 + R04 Atomic Identity Binding) ──────────────
+  // ── Chrome Bookmarks CRUD (Unified Atomic SQLite + Serialized Dispatcher — H02/H03) ──
 
   async createBookmark({ url, title, folderId = null, note = '' }, app) {
     await ensureInitialized(app);
-    const parentRes = resolveChromeParentIdStrict(folderId);
-    let chromeBookmarkId = null;
-
-    if (bridge.isConnected() && parentRes.ok) {
-      try {
-        const created = await bridge.callExtension('bookmarks.create', {
-          parentId: parentRes.chromeId,
-          title: title || url,
-          url,
-        });
-        chromeBookmarkId = created?.id ? String(created.id) : null;
-      } catch {
-        chromeBookmarkId = null;
-      }
-    }
-
     const item = db.createBookmarkItemAtomic({
       url,
       title,
       folderId,
       note,
-      chromeBookmarkId,
-      enqueue: !chromeBookmarkId,
+      chromeBookmarkId: null,
+      enqueue: true,
     });
+    if (bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
+    }
     app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
-    return item;
+    return db.getItem(item.id) || item;
   },
 
   async createFolder({ space = 'inbox', name, parentId = null }, app) {
@@ -757,27 +750,17 @@ export const api = {
     const cleanParentId = parentId === '__unsorted__' ? null : (parentId || null);
 
     if (space === 'bookmark') {
-      const parentRes = resolveChromeParentIdStrict(cleanParentId);
-      let chromeBookmarkId = null;
-      if (bridge.isConnected() && parentRes.ok) {
-        try {
-          const created = await bridge.callExtension('bookmarks.create', {
-            parentId: parentRes.chromeId,
-            title: name,
-          });
-          chromeBookmarkId = created?.id ? String(created.id) : null;
-        } catch {
-          chromeBookmarkId = null;
-        }
-      }
       const folder = db.createBookmarkFolderAtomic({
         name,
         parentId: cleanParentId,
-        chromeBookmarkId,
-        enqueue: !chromeBookmarkId,
+        chromeBookmarkId: null,
+        enqueue: true,
       });
+      if (bridge.isConnected()) {
+        await bridge.flushBookmarkSyncQueue().catch(() => {});
+      }
       app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
-      return folder;
+      return db.getFolder(folder.id) || folder;
     }
 
     const folder = db.createFolder({ space, name, parentId: cleanParentId, chromeBookmarkId: null });
@@ -793,24 +776,12 @@ export const api = {
     if (existing.chrome_bookmark_id && PROTECTED_CHROME_ROOT_IDS.has(existing.chrome_bookmark_id)) {
       throw new Error('Chrome root bookmark folders cannot be renamed');
     }
-    const updated = db.renameFolder(id, name);
-    if (existing.space === 'bookmark') {
-      if (existing.chrome_bookmark_id) {
-        const payload = { id: existing.chrome_bookmark_id, title: updated.name };
-        if (bridge.isConnected()) {
-          await bridge
-            .callExtension('bookmarks.update', payload)
-            .catch(() => db.enqueueSyncOp('bookmarks.update', payload, { entityType: 'folder', localId: id }));
-        } else {
-          db.enqueueSyncOp('bookmarks.update', payload, { entityType: 'folder', localId: id });
-        }
-      } else {
-        // Coalesce rename into the unsent bookmarks.create op (R03)
-        db.coalescePendingCreate({ entityType: 'folder', localId: id, title: updated.name });
-      }
+    const updated = db.renameBookmarkFolderAtomicWithSync(id, name);
+    if (existing.space === 'bookmark' && bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
     app.push('data-changed', { scope: existing.space, at: Date.now() });
-    return updated;
+    return db.getFolder(id) || updated;
   },
 
   async moveFolder({ id, parentId = null }, app) {
@@ -822,84 +793,22 @@ export const api = {
     if (existing.chrome_bookmark_id && PROTECTED_CHROME_ROOT_IDS.has(existing.chrome_bookmark_id)) {
       throw new Error('Chrome root bookmark folders cannot be moved');
     }
-    const updated = db.moveFolder(id, cleanParentId);
-    if (existing.space === 'bookmark') {
-      if (existing.chrome_bookmark_id) {
-        const parentRes = resolveChromeParentIdStrict(cleanParentId);
-        if (bridge.isConnected() && parentRes.ok) {
-          const payload = { id: existing.chrome_bookmark_id, parentId: parentRes.chromeId };
-          await bridge
-            .callExtension('bookmarks.move', payload)
-            .catch(() =>
-              db.enqueueSyncOp('bookmarks.move', payload, {
-                entityType: 'folder',
-                localId: id,
-                localParentId: cleanParentId || '',
-              })
-            );
-        } else {
-          db.enqueueSyncOp(
-            'bookmarks.move',
-            { id: existing.chrome_bookmark_id },
-            { entityType: 'folder', localId: id, localParentId: cleanParentId || '' }
-          );
-        }
-      } else {
-        db.coalescePendingCreate({ entityType: 'folder', localId: id, localParentId: cleanParentId || '' });
-      }
+    const updated = db.moveBookmarkFolderAtomicWithSync(id, cleanParentId);
+    if (existing.space === 'bookmark' && bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
     app.push('data-changed', { scope: existing.space, at: Date.now() });
-    return updated;
+    return db.getFolder(id) || updated;
   },
 
   async moveBookmark({ id, folderId = null, beforeItemId = null, afterItemId = null }, app) {
     await ensureInitialized(app);
-    const existing = db.getItem(id);
-    if (!existing) throw new Error('Bookmark not found');
-
-    const beforeItem = beforeItemId ? db.getItem(beforeItemId) : null;
-    const afterItem = afterItemId ? db.getItem(afterItemId) : null;
-    const targetFolderId = folderId || beforeItem?.folder_id || afterItem?.folder_id || null;
-
-    const updated = db.moveBookmarkItem(id, {
-      folderId: targetFolderId,
-      beforeItemId,
-      afterItemId,
-    });
-
-    if (updated.space === 'bookmark') {
-      if (updated.chrome_bookmark_id) {
-        const parentRes = resolveChromeParentIdStrict(targetFolderId);
-        const payload = {
-          id: updated.chrome_bookmark_id,
-          parentId: parentRes.ok ? parentRes.chromeId : undefined,
-          beforeChromeId: beforeItem?.chrome_bookmark_id || null,
-          afterChromeId: afterItem?.chrome_bookmark_id || null,
-        };
-        if (bridge.isConnected() && parentRes.ok) {
-          await bridge
-            .callExtension('bookmarks.move', payload)
-            .catch(() =>
-              db.enqueueSyncOp('bookmarks.move', payload, {
-                entityType: 'item',
-                localId: id,
-                localParentId: targetFolderId || '',
-              })
-            );
-        } else {
-          db.enqueueSyncOp('bookmarks.move', payload, {
-            entityType: 'item',
-            localId: id,
-            localParentId: targetFolderId || '',
-          });
-        }
-      } else {
-        db.coalescePendingCreate({ entityType: 'item', localId: id, localParentId: targetFolderId || '' });
-      }
+    const updated = db.moveBookmarkItemAtomicWithSync(id, { folderId, beforeItemId, afterItemId });
+    if (updated.space === 'bookmark' && bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
-
     app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
-    return updated;
+    return db.getItem(id) || updated;
   },
 
   async deleteFolder({ id }, app) {
@@ -910,17 +819,9 @@ export const api = {
     if (existing.chrome_bookmark_id && PROTECTED_CHROME_ROOT_IDS.has(existing.chrome_bookmark_id)) {
       throw new Error('Chrome root bookmark folders cannot be deleted');
     }
-    // Atomically deletes local subtree AND cancels any unsent sync_queue ops for removed local IDs (R03)
-    db.deleteFolder(id);
-    if (existing.space === 'bookmark' && existing.chrome_bookmark_id) {
-      const payload = { id: existing.chrome_bookmark_id };
-      if (bridge.isConnected()) {
-        await bridge
-          .callExtension('bookmarks.removeTree', payload)
-          .catch(() => db.enqueueSyncOp('bookmarks.removeTree', payload, { entityType: 'folder', localId: id }));
-      } else {
-        db.enqueueSyncOp('bookmarks.removeTree', payload, { entityType: 'folder', localId: id });
-      }
+    db.deleteFolderAtomicWithSync(id);
+    if (existing.space === 'bookmark' && bridge.isConnected()) {
+      await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
     app.push('data-changed', { scope: existing.space, at: Date.now() });
     return { deleted: true };
@@ -931,14 +832,17 @@ export const api = {
     return bridge.syncBookmarksFull();
   },
 
-  async confirmProfileReplacement({ profileId }, app) {
+  async confirmProfileReplacement({ profileId, forceDiscardPending = false }, app) {
     await ensureInitialized(app);
-    return bridge.confirmProfileReplacement(profileId);
+    return bridge.confirmProfileReplacement(profileId, { forceDiscardPending });
   },
 
-  async confirmLargeBookmarkRemoval(_params, app) {
+  async confirmLargeBookmarkRemoval({ approvalToken = null } = {}, app) {
     await ensureInitialized(app);
-    return bridge.syncBookmarksFull({ allowLargeRemoval: true });
+    const q = parseJsonObjectSetting(db.getSetting('bookmark_quarantine_json', ''));
+    const token = approvalToken || q?.deletionHash || null;
+    if (!token) throw new Error('No quarantined bookmark deletion set to confirm');
+    return bridge.syncBookmarksFull({ approvalToken: token });
   },
 
   async listSyncQueue(_params, app) {
@@ -1443,9 +1347,9 @@ export const api = {
     return { width: w, height: h };
   },
 
-  async captureItemSnapshot({ itemId }, app) {
+  async captureItemSnapshot({ itemId, background = false }, app) {
     await ensureInitialized(app);
-    return scanner.captureOfflineSnapshot(itemId);
+    return scanner.captureOfflineSnapshot(itemId, { background: !!background });
   },
 
   async openLivePreview({ url, title = '' }, app) {
@@ -1591,6 +1495,7 @@ export const api = {
       throw new Error('Not enough readable content cached for this link. Click ↻ in Reader to capture text first.');
     }
 
+    const startUrlRev = Number(item.url_revision || 1);
     const res = await runPluggableSummarize({
       text: sourceText,
       type: summaryType,
@@ -1599,7 +1504,11 @@ export const api = {
       context: `Webpage titled "${item.title}" (${item.domain || item.url})`,
     });
 
-    const updated = db.setItemSummary(itemId, res.summary);
+    // H05: Reject stale summary completion if the item's URL was edited while summarizing
+    const updated = db.setItemSummary(itemId, res.summary, { expectedUrlRevision: startUrlRev });
+    if (!updated) {
+      throw new Error('Link URL changed while summarizing — discarded stale summary');
+    }
     app.push('data-changed', { scope: 'all', at: Date.now() });
     return {
       summary: res.summary,

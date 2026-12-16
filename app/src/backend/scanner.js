@@ -7,14 +7,16 @@ import { extractDomain, isStorableUrl, classifyLaunchUrl } from './url.js';
 const MAX_FETCH_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap per page fetch (R09)
 const SCAN_QUEUE_CONCURRENCY = 4;
 
-export function buildWatchConfigKey(entry) {
+export function buildWatchConfigKey(entry, sourceType = '') {
   const ignorePattern = entry?.condition_type === 'ignore' ? String(entry?.condition_value || '') : '';
   return JSON.stringify([
     String(entry?.url || ''),
+    Number(entry?.url_revision || 1),
     String(entry?.fetch_mode || 'auto'),
     String(entry?.feed_url || ''),
     String(entry?.css_selector || ''),
     ignorePattern,
+    String(sourceType || ''),
   ]);
 }
 
@@ -283,7 +285,7 @@ export function evaluateTriggerCondition(conditionType, conditionValue, diff, ne
   return true;
 }
 
-async function readTextBounded(res, maxBytes = MAX_FETCH_BODY_BYTES) {
+export async function readTextBounded(res, maxBytes = MAX_FETCH_BODY_BYTES) {
   const clHeader = res.headers?.get?.('content-length');
   if (clHeader) {
     const cl = Number(clHeader);
@@ -317,8 +319,10 @@ async function readTextBounded(res, maxBytes = MAX_FETCH_BODY_BYTES) {
     }
   }
 
+  // M05: Non-streaming fallback measures exact UTF-8 bytes (not UTF-16 code units!)
   const text = await res.text();
-  if (text.length > maxBytes) {
+  const byteLen = new TextEncoder().encode(text).byteLength;
+  if (byteLen > maxBytes) {
     throw new Error(`Response exceeded ${Math.round(maxBytes / 1024)} KB limit`);
   }
   return text;
@@ -464,6 +468,7 @@ export class UrlScanner {
   async _scanItemInternal(itemId) {
     const entry = this.db.getWatchEntry(itemId);
     if (!entry) throw new Error('Item not found');
+    const startUrlRev = Number(entry.url_revision || 1);
 
     const url = entry.url;
     if (!/^https?:\/\//i.test(url)) {
@@ -472,14 +477,16 @@ export class UrlScanner {
     }
 
     let extractedText = '';
+    let sourceType = 'html';
     let httpStatus = 200;
     let healthDetail = '200 OK';
     let discoveredFeed = entry.feed_url || null;
+    const hasSelector = !!(entry.css_selector && String(entry.css_selector).trim());
 
     try {
       // Mode 1: Chrome Extension session/DOM fetch (auth-walled or complex CSS selector)
       if (
-        (entry.fetch_mode === 'chrome' || (entry.fetch_mode === 'selector' && entry.css_selector)) &&
+        (entry.fetch_mode === 'chrome' || (entry.fetch_mode === 'selector' && hasSelector)) &&
         this.bridge?.isConnected()
       ) {
         try {
@@ -487,11 +494,19 @@ export class UrlScanner {
             url,
             cssSelector: entry.css_selector || '',
             useOpenTab: true,
+            timeoutMs: 10000,
           }, 12000);
-          if (extRes?.ok && extRes.text) {
+          if (extRes?.ok && extRes.text && (!hasSelector || extRes.selectorMatched !== false)) {
             extractedText = extRes.text;
             httpStatus = extRes.status || 200;
+            sourceType = hasSelector ? `selector-${extRes.via || 'chrome'}` : `chrome-${extRes.via || 'fetch'}`;
             healthDetail = extRes.via === 'open-tab' ? '200 OK (Chrome Tab)' : '200 OK (Chrome Session)';
+          } else if (hasSelector && extRes?.selectorMatched === false && extRes?.via === 'open-tab') {
+            // H07: Selector explicitly failed to match in live DOM — do NOT fall back to full page text!
+            const msg = `Selector not found: ${entry.css_selector}`;
+            this.db.recordWatchCheck(itemId, { httpStatus: extRes.status || 200, healthDetail: msg });
+            this.onDataChange('scanner');
+            return { itemId, error: msg, selectorMissing: true };
           }
         } catch {
           // Fall back to direct backend fetch below if extension fetch unavailable
@@ -506,6 +521,7 @@ export class UrlScanner {
             const feedTxt = extractFeedText(fRes.text);
             if (feedTxt) {
               extractedText = feedTxt;
+              sourceType = 'rss';
               httpStatus = fRes.status;
               healthDetail = `${fRes.status} OK (RSS)`;
             }
@@ -528,11 +544,20 @@ export class UrlScanner {
 
           if (ct.includes('xml') || ct.includes('rss') || ct.includes('atom')) {
             extractedText = extractFeedText(rawText) || extractReadableText(rawText);
+            sourceType = 'rss';
             healthDetail = `${res.status} OK (Feed)`;
-          } else if (entry.css_selector) {
-            extractedText = extractBySimpleSelector(rawText, entry.css_selector);
-            healthDetail = extractedText ? `${res.status} OK (CSS)` : `${res.status} OK (Selector fallback)`;
-            if (!extractedText) extractedText = extractReadableText(rawText);
+          } else if (hasSelector) {
+            // H07: Strict selector watch — NEVER fall back to full page text or overwrite baseline on miss!
+            const selText = extractBySimpleSelector(rawText, entry.css_selector);
+            if (!selText) {
+              const msg = `Selector did not match: ${entry.css_selector}`;
+              this.db.recordWatchCheck(itemId, { httpStatus, healthDetail: msg });
+              this.onDataChange('scanner');
+              return { itemId, error: msg, selectorMissing: true };
+            }
+            extractedText = selText;
+            sourceType = 'selector-html';
+            healthDetail = `${res.status} OK (CSS)`;
           } else {
             // Try RSS/Atom auto-discovery on first check in 'auto' mode
             if (entry.fetch_mode === 'auto' && !entry.feed_url) {
@@ -545,6 +570,7 @@ export class UrlScanner {
                     if (feedTxt) {
                       discoveredFeed = foundFeed;
                       extractedText = feedTxt;
+                      sourceType = 'rss';
                       healthDetail = `${res.status} OK (RSS discovered)`;
                     }
                   }
@@ -555,6 +581,7 @@ export class UrlScanner {
             }
             if (!extractedText) {
               extractedText = extractReadableText(rawText);
+              sourceType = 'html';
               healthDetail = `${res.status} OK`;
             }
           }
@@ -568,6 +595,12 @@ export class UrlScanner {
       return { itemId, error: msg };
     }
 
+    // H05: Reject stale completion if item's URL changed while scan was in flight!
+    const latestItem = this.db.getItem(itemId);
+    if (!latestItem || Number(latestItem.url_revision || 1) !== startUrlRev) {
+      return { itemId, skipped: true, staleUrlRevision: true };
+    }
+
     // Apply ignore regex before hashing/diffing if configured
     const normalizedText =
       entry.condition_type === 'ignore'
@@ -575,14 +608,14 @@ export class UrlScanner {
         : extractedText;
     const contentHash = fnv1aHash(normalizedText);
 
-    // R06: Compare strictly against independent watch_baselines (never Reader snapshots!)
+    // R06 + H07: Compare strictly against independent watch_baselines keyed by URL, revision, config & sourceType!
     const effectiveEntry = { ...entry, feed_url: discoveredFeed || entry.feed_url || '' };
-    const configKey = buildWatchConfigKey(effectiveEntry);
+    const configKey = buildWatchConfigKey(effectiveEntry, sourceType);
     const prevBase = this.db.getWatchBaseline(itemId);
 
-    // First baseline capture (or extraction config changed): commit baseline without firing false alert
+    // First baseline capture (or extraction config / source changed): commit baseline without firing false alert
     if (!prevBase || prevBase.config_key !== configKey) {
-      this.db.commitWatchScanResult(itemId, {
+      const cRes = this.db.commitWatchScanResult(itemId, {
         configKey,
         contentHash,
         extractedText: normalizedText,
@@ -591,13 +624,15 @@ export class UrlScanner {
         feedUrl: discoveredFeed,
         changed: false,
         nextWatchStatus: entry.enabled ? 'watching' : null,
+        expectedUrlRevision: startUrlRev,
       });
+      if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
       this.onDataChange('scanner');
-      return { itemId, baseline: true, httpStatus, healthDetail };
+      return { itemId, baseline: true, httpStatus, healthDetail, sourceType };
     }
 
     if (prevBase.content_hash === contentHash) {
-      this.db.commitWatchScanResult(itemId, {
+      const cRes = this.db.commitWatchScanResult(itemId, {
         configKey,
         contentHash,
         extractedText: normalizedText,
@@ -606,16 +641,18 @@ export class UrlScanner {
         feedUrl: discoveredFeed,
         changed: false,
         nextWatchStatus: entry.watch_status === 'error' && entry.enabled ? 'watching' : null,
+        expectedUrlRevision: startUrlRev,
       });
+      if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
       this.onDataChange('scanner');
-      return { itemId, changed: false, httpStatus, healthDetail };
+      return { itemId, changed: false, httpStatus, healthDetail, sourceType };
     }
 
     const diff = computeLineDiff(prevBase.extracted_text, normalizedText);
     const triggered = evaluateTriggerCondition(entry.condition_type, entry.condition_value, diff, normalizedText);
 
     if (!triggered) {
-      this.db.commitWatchScanResult(itemId, {
+      const cRes = this.db.commitWatchScanResult(itemId, {
         configKey,
         contentHash,
         extractedText: normalizedText,
@@ -623,7 +660,9 @@ export class UrlScanner {
         healthDetail,
         feedUrl: discoveredFeed,
         changed: false,
+        expectedUrlRevision: startUrlRev,
       });
+      if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
       this.onDataChange('scanner');
       return { itemId, changed: false, filteredOut: true };
     }
@@ -637,7 +676,7 @@ export class UrlScanner {
       !!entry.auto_open_chrome &&
       (!entry.last_auto_opened_at || now - entry.last_auto_opened_at >= cooldownMs);
 
-    this.db.commitWatchScanResult(itemId, {
+    const cRes = this.db.commitWatchScanResult(itemId, {
       configKey,
       contentHash,
       extractedText: normalizedText,
@@ -649,7 +688,9 @@ export class UrlScanner {
       diffNew: diff.diffNew,
       autoOpened: false,
       nextWatchStatus: 'updated',
+      expectedUrlRevision: startUrlRev,
     });
+    if (!cRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
 
     let autoOpened = false;
     if (canAutoOpen) {
@@ -693,25 +734,26 @@ export class UrlScanner {
     }
 
     this.onDataChange('scanner');
-    return { itemId, changed: true, autoOpened, diff };
+    return { itemId, changed: true, autoOpened, diff, sourceType };
   }
 
-  // Capture a clean offline readable snapshot for the Reader Pane without altering watch_baselines or watch_status (R06)
-  async captureOfflineSnapshot(itemId) {
+  // Capture a clean offline readable snapshot for the Reader Pane without altering watch_baselines or watch_status (R06 + H04 + H05)
+  async captureOfflineSnapshot(itemId, { background = true, allowNetworkInOffline = false } = {}) {
     const item = this.db.getItem(itemId);
     if (!item) throw new Error('Item not found');
     if (!/^https?:\/\//i.test(item.url)) {
       throw new Error('Offline snapshots are supported for http(s) links only');
     }
+    const startUrlRev = Number(item.url_revision || 1);
 
     let extractedText = '';
 
-    // 1. If this URL is already open in Chrome, read the live rendered DOM (handles SPAs & auth-walled pages cleanly!)
+    // 1. If this URL is already open in Chrome, read the live rendered DOM (local Chrome IPC — zero external network!)
     if (this.bridge?.isConnected()) {
       try {
         const liveRes = await this.bridge.callExtension(
           'scanner.fetchPage',
-          { url: item.url, useOpenTab: true, onlyOpenTab: true },
+          { url: item.url, useOpenTab: true, onlyOpenTab: true, timeoutMs: 7000 },
           8000
         );
         if (liveRes?.ok && liveRes.text && liveRes.text.trim().length >= 40) {
@@ -720,12 +762,21 @@ export class UrlScanner {
             : liveRes.text.trim().slice(0, 16000);
         }
       } catch {
-        // Fall through to direct fetch
+        // Fall through to offline policy check before any network fetch
       }
     }
 
-    // 2. Direct HTTP fetch + bounded body read + hardened Reader-Mode HTML extraction
+    // 2. H04: Centralized offline policy enforcement (rechecked right after awaiting Chrome DOM!)
     if (!extractedText) {
+      if (this.isOfflineMode() && (background || !allowNetworkInOffline)) {
+        return {
+          captured: false,
+          skippedOffline: true,
+          changed: false,
+          snapshots: this.db.listSnapshots(itemId, 5),
+        };
+      }
+
       const res = await fetchTextWithLimits(item.url, {}, { timeoutMs: 10000 });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} ${res.statusText || 'Error'}`.trim());
@@ -742,10 +793,35 @@ export class UrlScanner {
       throw new Error('Could not extract readable text from this page (try opening it in Chrome first or using Live Preview)');
     }
 
+    // H05: Reject stale capture if item's URL changed while capture was in flight!
+    const latestItem = this.db.getItem(itemId);
+    if (!latestItem || Number(latestItem.url_revision || 1) !== startUrlRev) {
+      return {
+        captured: false,
+        staleUrlRevision: true,
+        changed: false,
+        snapshots: this.db.listSnapshots(itemId, 5),
+      };
+    }
+
     const contentHash = fnv1aHash(extractedText);
     const prev = this.db.getLatestSnapshot(itemId);
+    let savedId = null;
     if (!prev || prev.content_hash !== contentHash) {
-      this.db.saveSnapshot(itemId, { contentHash, extractedText });
+      savedId = this.db.saveSnapshot(itemId, {
+        contentHash,
+        extractedText,
+        url: item.url,
+        urlRevision: startUrlRev,
+      });
+    }
+    if (savedId === null && (!prev || prev.content_hash !== contentHash)) {
+      return {
+        captured: false,
+        staleUrlRevision: true,
+        changed: false,
+        snapshots: this.db.listSnapshots(itemId, 5),
+      };
     }
     this.onDataChange('reader');
     return {

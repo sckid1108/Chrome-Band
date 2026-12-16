@@ -1,7 +1,7 @@
 // Chrome-Band Desktop Band UI Controller (Vanilla ES Module)
 // Note: Never declare a top-level `chrome` identifier on WebView2!
 
-import { esc, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
+import { esc, isScannerEntryBroken, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
 import { SemanticEngine, buildFolderBreadcrumb, deriveShortFolderName } from './semantic.js';
 
 const $ = (id) => document.getElementById(id);
@@ -410,30 +410,7 @@ function renderSubToolbar() {
 
   if (state.view === 'live') {
     if (!state.live?.connected) {
-      if (state.view === 'scanner') {
-    const updCount = state.scannerEntries.filter((e) => e.watch_status === 'updated').length;
-    const snzCount = state.scannerEntries.filter((e) => e.watch_status === 'snoozed' || !!e.snooze_until).length;
-    const watchCount = state.scannerEntries.filter((e) => e.enabled).length;
-    const errCount = state.scannerEntries.filter((e) => e.watch_status === 'error').length;
-    const muted = !!state.settings.scannerMuted;
-    const f = state.scannerFilter;
-
-    bar.innerHTML = `
-      <button data-action="scanner-filter" data-filter="all" class="btn btn-xs px-1.5 ${f === 'all' ? 'btn-primary btn-soft' : 'btn-ghost'}" title="Show all Scanner &amp; Snoozed items">All</button>
-      <button data-action="scanner-filter" data-filter="updated" class="btn btn-xs px-1.5 ${f === 'updated' ? 'btn-success btn-soft' : 'btn-ghost'}" title="Show unread updates">● ${updCount}</button>
-      <button data-action="scanner-filter" data-filter="snoozed" class="btn btn-xs px-1.5 ${f === 'snoozed' ? 'btn-warning btn-soft' : 'btn-ghost'}" title="Show snoozed reminders">⏰ ${snzCount}</button>
-      <button data-action="scanner-filter" data-filter="watching" class="btn btn-xs px-1.5 ${f === 'watching' ? 'btn-primary btn-soft' : 'btn-ghost'}" title="Show actively watched URLs">◉ ${watchCount}</button>
-      <button data-action="scanner-filter" data-filter="error" class="btn btn-xs px-1.5 ${f === 'error' ? 'btn-error btn-soft' : 'btn-ghost'}" title="Show broken / 404 links">! ${errCount}</button>
-      <div class="flex items-center gap-0.5 ml-auto">
-        <button data-action="scan-all-now" class="btn btn-xs btn-ghost px-1.5" title="Scan all watched URLs now">↻</button>
-        <button data-action="run-health-audit" class="btn btn-xs btn-ghost px-1.5" title="Run a gentle Link-Health check across your saved links to find 404s">Health</button>
-        <button data-action="toggle-scanner-mute" class="btn btn-xs btn-ghost btn-square" title="${muted ? 'Scanner alerts muted — click to unmute' : 'Mute scanner sounds &amp; toast notifications'}">${muted ? '🔇' : '🔊'}</button>
-      </div>
-    `;
-    return;
-  }
-
-  bar.innerHTML = '';
+      bar.innerHTML = '';
       return;
     }
     const dupCount = (state.live.duplicateCanonicalUrls || []).length;
@@ -480,7 +457,7 @@ function renderSubToolbar() {
     const updCount = state.scannerEntries.filter((e) => e.watch_status === 'updated').length;
     const snzCount = state.scannerEntries.filter((e) => e.watch_status === 'snoozed' || !!e.snooze_until).length;
     const watchCount = state.scannerEntries.filter((e) => e.enabled).length;
-    const errCount = state.scannerEntries.filter((e) => e.watch_status === 'error').length;
+    const errCount = state.scannerEntries.filter((e) => isScannerEntryBroken(e)).length;
     const muted = !!state.settings.scannerMuted;
     const f = state.scannerFilter;
 
@@ -572,33 +549,79 @@ function mergeSessionDetailsCache(prevSessions, nextSessions) {
   });
 }
 
+function applyItemStatusPatch(itemStatuses) {
+  if (!Array.isArray(itemStatuses) || itemStatuses.length === 0) return;
+  const byId = new Map(itemStatuses.map((s) => [s.id, s]));
+  const patchList = (list) =>
+    (list || []).map((item) => {
+      const s = byId.get(item.id);
+      if (!s) return item;
+      return {
+        ...item,
+        watch_status: s.watch_status,
+        snooze_until: s.snooze_until,
+        health_status: s.health_status,
+        health_detail: s.health_detail,
+        url_revision: s.url_revision ?? item.url_revision,
+      };
+    });
+  state.inboxItems = patchList(state.inboxItems);
+  state.bookmarkItems = patchList(state.bookmarkItems);
+}
+
+// M03: Serialized scoped refresh queue — merges overlapping scopes instead of dropping sibling events
 let refreshGen = 0;
+let refreshInFlight = false;
+const queuedRefreshScopes = new Set();
+
+async function drainRefreshQueue() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    while (queuedRefreshScopes.size > 0) {
+      const batch = [...queuedRefreshScopes];
+      queuedRefreshScopes.clear();
+      const myGen = ++refreshGen;
+      const res = await tiny.api.call('getScopedState', { scopes: batch });
+      if (myGen !== refreshGen) continue;
+      if (res?.full && res.data) {
+        applyBootstrapData(res.data);
+        renderAll();
+        continue;
+      }
+      const p = res?.patch || {};
+      if (p.inboxItems !== undefined) state.inboxItems = p.inboxItems;
+      if (p.inboxFolders !== undefined) state.inboxFolders = p.inboxFolders;
+      if (p.bookmarkItems !== undefined) state.bookmarkItems = p.bookmarkItems;
+      if (p.bookmarkFolders !== undefined) state.bookmarkFolders = p.bookmarkFolders;
+      if (p.tags !== undefined) state.tags = p.tags;
+      if (p.sessions !== undefined) state.sessions = mergeSessionDetailsCache(state.sessions, p.sessions);
+      if (p.scannerEntries !== undefined) state.scannerEntries = p.scannerEntries;
+      if (p.itemStatuses !== undefined) applyItemStatusPatch(p.itemStatuses);
+      if (p.staleTabCount !== undefined) state.staleTabCount = p.staleTabCount;
+      if (p.scannerMetrics !== undefined) state.scannerMetrics = p.scannerMetrics;
+      if (p.storageStats !== undefined) state.storageStats = p.storageStats;
+      if (p.pendingSyncCount !== undefined) state.pendingSyncCount = p.pendingSyncCount;
+      if (p.failedSyncCount !== undefined) state.failedSyncCount = p.failedSyncCount;
+      if (p.bookmarkQuarantine !== undefined) state.bookmarkQuarantine = p.bookmarkQuarantine;
+      renderAll();
+      if (state.settings.semantic?.enabled && semanticEngine.status === 'ready' && (p.inboxItems || p.bookmarkItems)) {
+        semanticEngine.syncAndIndex(state).catch(() => {});
+      }
+    }
+  } finally {
+    refreshInFlight = false;
+    if (queuedRefreshScopes.size > 0) {
+      drainRefreshQueue().catch(() => {});
+    }
+  }
+}
+
 async function refreshScopes(scopes = ['all']) {
-  const myGen = ++refreshGen;
-  const res = await tiny.api.call('getScopedState', { scopes });
-  if (myGen !== refreshGen) return; // Reject stale out-of-order reply (R16)
-  if (res?.full && res.data) {
-    applyBootstrapData(res.data);
-    return;
+  for (const s of Array.isArray(scopes) ? scopes : [scopes]) {
+    if (s) queuedRefreshScopes.add(s);
   }
-  const p = res?.patch || {};
-  if (p.inboxItems !== undefined) state.inboxItems = p.inboxItems;
-  if (p.inboxFolders !== undefined) state.inboxFolders = p.inboxFolders;
-  if (p.bookmarkItems !== undefined) state.bookmarkItems = p.bookmarkItems;
-  if (p.bookmarkFolders !== undefined) state.bookmarkFolders = p.bookmarkFolders;
-  if (p.tags !== undefined) state.tags = p.tags;
-  if (p.sessions !== undefined) state.sessions = mergeSessionDetailsCache(state.sessions, p.sessions);
-  if (p.scannerEntries !== undefined) state.scannerEntries = p.scannerEntries;
-  if (p.staleTabCount !== undefined) state.staleTabCount = p.staleTabCount;
-  if (p.scannerMetrics !== undefined) state.scannerMetrics = p.scannerMetrics;
-  if (p.storageStats !== undefined) state.storageStats = p.storageStats;
-  if (p.pendingSyncCount !== undefined) state.pendingSyncCount = p.pendingSyncCount;
-  if (p.failedSyncCount !== undefined) state.failedSyncCount = p.failedSyncCount;
-  if (p.bookmarkQuarantine !== undefined) state.bookmarkQuarantine = p.bookmarkQuarantine;
-  renderAll();
-  if (state.settings.semantic?.enabled && semanticEngine.status === 'ready' && (p.inboxItems || p.bookmarkItems)) {
-    semanticEngine.syncAndIndex(state).catch(() => {});
-  }
+  await drainRefreshQueue();
 }
 
 function applyBootstrapData(data) {
@@ -2420,7 +2443,10 @@ async function handleActionClick(ev) {
           variant: 'warning',
         });
         if (!ok) break;
-        const res = await tiny.api.call('dedupeLiveTabs');
+        const res = await tiny.api.call('dedupeLiveTabs', {
+          confirmedCandidates: preview.candidates || [],
+          connectionEpoch: preview.connectionEpoch,
+        });
         const skipped = (res.skippedTabs || []).length;
         const failed = (res.failedTabIds || []).length;
         const parts = [`Closed ${res.closedCount} duplicate tab(s)`];
@@ -2691,7 +2717,17 @@ async function handleActionClick(ev) {
 
       case 'restore-session': {
         const sid = el.dataset.id;
-        let res = await tiny.api.call('restoreSession', { id: sid, openInNewWindow: true });
+        if (!state.pendingRestoreOps) state.pendingRestoreOps = new Map();
+        let operationId = state.pendingRestoreOps.get(sid);
+        if (!operationId) {
+          operationId = `rst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          state.pendingRestoreOps.set(sid, operationId);
+        }
+        let res = await tiny.api.call('restoreSession', { id: sid, openInNewWindow: true, operationId });
+        if (res?.operationId) {
+          operationId = res.operationId;
+          state.pendingRestoreOps.set(sid, operationId);
+        }
         if (res?.requiresConfirmation) {
           const ok = await uiConfirm({
             title: 'Chrome Extension Disconnected',
@@ -2704,13 +2740,16 @@ async function handleActionClick(ev) {
             id: sid,
             openInNewWindow: true,
             allowPartialExternal: true,
-            operationId: res.operationId,
+            operationId,
           });
         }
         const opened = res?.opened ?? 0;
         const requested = res?.requested ?? opened;
         const skipped = res?.skipped ?? 0;
         const failed = res?.failed ?? 0;
+        if (failed === 0 && opened + skipped >= requested) {
+          state.pendingRestoreOps.delete(sid);
+        }
         const targetLabel = res?.restoredExternally ? 'externally' : 'in Chrome';
         const suffix = [
           skipped > 0 ? `${skipped} skipped` : '',
@@ -3346,7 +3385,9 @@ $('confirmProfileSwitchBtn')?.addEventListener('click', async () => {
 
 $('confirmLargeRemovalBtn')?.addEventListener('click', async () => {
   try {
-    await tiny.api.call('confirmLargeBookmarkRemoval');
+    await tiny.api.call('confirmLargeBookmarkRemoval', {
+      approvalToken: state.bookmarkQuarantine?.deletionHash || '',
+    });
     showToast('Confirmed and synced Chrome bookmark tree');
     $('settingsModal').close();
     await refreshBootstrap();

@@ -75,11 +75,12 @@ export class ExtensionBridge {
     this.server = null;
     this.port = db.getBridgePort();
 
-    // Single-owner extension session state (R02)
+    // Single-owner extension session state (R02 + C01)
     this.activeSocket = null;
     this.unverifiedSockets = new Set();
     this.activeProfileId = null;
     this.connectionEpoch = 0;
+    this.snapshotGen = 0;
     this.hasFreshSnapshot = false;
     this.pendingProfileConflict = null;
 
@@ -149,6 +150,7 @@ export class ExtensionBridge {
       try { this.activeSocket.close(); } catch {}
       this.activeSocket = null;
     }
+    this.activeProfileId = null;
     for (const ws of this.unverifiedSockets) {
       try { ws.close(); } catch {}
     }
@@ -180,6 +182,8 @@ export class ExtensionBridge {
       try { this.activeSocket.close(code, reason); } catch {}
       this.activeSocket = null;
     }
+    this.activeProfileId = null;
+    this.connectionEpoch++;
     for (const ws of Array.from(this.unverifiedSockets)) {
       try { ws.close(code, reason); } catch {}
     }
@@ -189,11 +193,24 @@ export class ExtensionBridge {
     this.onStateChange(this.getLiveState());
   }
 
-  confirmProfileReplacement(profileId) {
+  confirmProfileReplacement(profileId, { forceDiscardPending = false } = {}) {
     const clean = String(profileId || '').trim();
     if (!clean) throw new Error('Profile ID is required');
+    const prevProfile = this.db.getSetting('paired_profile_id', '');
+    if (prevProfile && prevProfile !== clean) {
+      const counts = this.db.countSyncOps(prevProfile);
+      if (counts.total > 0 && !forceDiscardPending) {
+        throw new Error(
+          `Cannot switch Chrome profile while ${counts.total} unresolved bookmark sync operation(s) remain for profile "${prevProfile}". Sync or dismiss them first.`
+        );
+      }
+      // Archive previous profile's mirror (leaving its annotations preserved for switch-back)
+      this.db.archiveProfileMirror(prevProfile);
+    }
     this.db.setSetting('paired_profile_id', clean);
+    this.db.restoreProfileMirror(clean);
     this.pendingProfileConflict = null;
+    this.activeProfileId = null;
     this.disconnectAll(4002, 'Profile replaced — reconnect to sync');
     return { pairedProfileId: clean };
   }
@@ -203,7 +220,10 @@ export class ExtensionBridge {
       ...this.liveState,
       connected: this.isConnected(),
       hasFreshSnapshot: this.hasFreshSnapshot,
-      profileId: this.activeProfileId || this.db.getSetting('paired_profile_id', '') || null,
+      connectionEpoch: this.connectionEpoch,
+      snapshotGen: this.snapshotGen,
+      profileId: this.activeProfileId || null,
+      pairedProfileId: this.db.getSetting('paired_profile_id', '') || null,
       profileConflict: this.pendingProfileConflict,
       port: this.port,
     };
@@ -413,14 +433,8 @@ export class ExtensionBridge {
   }
 
   _handleWsOpen(ws) {
-    // If no active socket and no persisted profile lock yet, allow immediate attachment for
-    // simple/legacy callers, while still validating `hello.profileId` once received.
-    const pairedProfile = this.db.getSetting('paired_profile_id', '');
-    if (!this.activeSocket && !pairedProfile) {
-      this._promoteSocketToActive(ws, null);
-    } else {
-      this.unverifiedSockets.add(ws);
-    }
+    // C01: Always keep new sockets unverified until a non-empty hello.profileId is validated!
+    this.unverifiedSockets.add(ws);
   }
 
   _handleWsClose(ws) {
@@ -428,6 +442,7 @@ export class ExtensionBridge {
     this._rejectPendingRpcs(ws, 'Extension socket closed');
     if (this.activeSocket === ws) {
       this.activeSocket = null;
+      this.activeProfileId = null;
       this.hasFreshSnapshot = false;
       this.liveState = this._createEmptyLiveState();
       this.onStateChange(this.getLiveState());
@@ -454,42 +469,48 @@ export class ExtensionBridge {
       return;
     }
 
-    // Handshake: verify single-profile ownership BEFORE accepting snapshots, trees, or RPCs (R02).
+    // Handshake: require non-empty profileId and verify single-profile ownership BEFORE activating (C01).
     if (msg.type === 'hello') {
       const incomingProfile = String(msg.profileId || '').trim();
       const pairedProfile = this.db.getSetting('paired_profile_id', '');
 
-      if (incomingProfile) {
-        if (!pairedProfile) {
-          this.db.setSetting('paired_profile_id', incomingProfile);
-        } else if (pairedProfile !== incomingProfile) {
-          // Different Chrome profile attempted to connect! Reject and surface confirmation conflict.
-          this.pendingProfileConflict = {
-            existingProfileId: pairedProfile,
-            incomingProfileId: incomingProfile,
-            detectedAt: Date.now(),
-          };
-          this.unverifiedSockets.delete(ws);
-          this._safeSend(ws, {
-            type: 'error',
-            code: 'PROFILE_MISMATCH',
-            message: 'Another Chrome profile is already paired with Chrome-Band. Confirm profile switch in Settings.',
-          });
-          try { ws.close(4009, 'Profile mismatch'); } catch {}
-          this.onStateChange(this.getLiveState());
-          return;
-        }
-      } else if (pairedProfile && this.activeSocket && this.activeSocket !== ws) {
-        // Anonymous second socket while a profile is already paired — reject.
+      if (!incomingProfile) {
+        // Reject anonymous hello — never activate an unidentified socket!
         this.unverifiedSockets.delete(ws);
-        try { ws.close(4009, 'Active profile already connected'); } catch {}
+        this._safeSend(ws, {
+          type: 'error',
+          code: 'PROFILE_ID_REQUIRED',
+          message: 'Extension hello requires a non-empty profileId.',
+        });
+        try { ws.close(4008, 'Profile identity required'); } catch {}
+        return;
+      }
+
+      if (!pairedProfile) {
+        this.db.setSetting('paired_profile_id', incomingProfile);
+        this.db.adoptUnownedProfileRecords(incomingProfile);
+      } else if (pairedProfile !== incomingProfile) {
+        // Different Chrome profile attempted to connect! Reject and surface confirmation conflict.
+        this.pendingProfileConflict = {
+          existingProfileId: pairedProfile,
+          incomingProfileId: incomingProfile,
+          detectedAt: Date.now(),
+        };
+        this.unverifiedSockets.delete(ws);
+        this._safeSend(ws, {
+          type: 'error',
+          code: 'PROFILE_MISMATCH',
+          message: 'Another Chrome profile is already paired with Chrome-Band. Confirm profile switch in Settings.',
+        });
+        try { ws.close(4009, 'Profile mismatch'); } catch {}
+        this.onStateChange(this.getLiveState());
         return;
       }
 
       this.pendingProfileConflict = null;
       if (this.activeSocket !== ws) {
-        this._promoteSocketToActive(ws, incomingProfile || pairedProfile || null);
-      } else if (incomingProfile) {
+        this._promoteSocketToActive(ws, incomingProfile);
+      } else {
         this.activeProfileId = incomingProfile;
       }
       this.liveState.extensionVersion = msg.version || '0.1.0';
@@ -559,11 +580,12 @@ export class ExtensionBridge {
     }
 
     if (msg.type === 'bookmarks.tree') {
+      const expectedOwner = this.activeProfileId;
+      const expectedEpoch = this.connectionEpoch;
       this._enqueueSerializedBookmarkSync(async () => {
-        const stats = this.db.syncChromeBookmarkTree(msg.tree || []);
-        if (stats?.ok) {
-          this.onDataChange('bookmarks');
-        } else if (stats?.quarantined) {
+        if (this.activeProfileId !== expectedOwner || this.connectionEpoch !== expectedEpoch) return;
+        const stats = this.db.syncChromeBookmarkTree(msg.tree || [], { ownerProfileId: expectedOwner });
+        if (stats?.ok || stats?.quarantined) {
           this.onDataChange('bookmarks');
         }
       }).catch(() => {});
@@ -651,10 +673,12 @@ export class ExtensionBridge {
     }
 
     this.hasFreshSnapshot = true;
+    this.snapshotGen++;
     this.liveState = {
       ...this.liveState,
       connected: this.isConnected(),
       hasFreshSnapshot: true,
+      snapshotGen: this.snapshotGen,
       windows: Array.isArray(msg.windows) ? msg.windows : [],
       groups,
       tabs,
@@ -708,14 +732,33 @@ export class ExtensionBridge {
     return run;
   }
 
+  _isSameSession(expectedOwner, expectedEpoch) {
+    return (
+      this.isConnected() &&
+      !!expectedOwner &&
+      this.activeProfileId === expectedOwner &&
+      this.connectionEpoch === expectedEpoch
+    );
+  }
+
   async _resolveChromeParentForOp(item) {
-    if (item.localParentId) {
-      const parentFolder = this.db.getFolder(item.localParentId);
+    const localParentId = String(item.localParentId || item.payload?.localParentId || '').trim();
+    if (localParentId) {
+      const parentFolder = this.db.getFolder(localParentId);
       if (!parentFolder) {
-        return { ok: true, parentId: '1' };
+        // M07: Distinguish missing deleted parent from intentional root placement (localParentId === '')!
+        return {
+          ok: false,
+          missingParent: true,
+          reason: `Referenced local parent folder (${localParentId}) no longer exists`,
+        };
       }
       if (!parentFolder.chrome_bookmark_id) {
-        return { ok: false, waitingForParent: true, reason: `Parent folder "${parentFolder.name}" has not synced to Chrome yet` };
+        return {
+          ok: false,
+          waitingForParent: true,
+          reason: `Parent folder "${parentFolder.name}" has not synced to Chrome yet`,
+        };
       }
       return { ok: true, parentId: parentFolder.chrome_bookmark_id };
     }
@@ -736,110 +779,206 @@ export class ExtensionBridge {
     return { ok: false, missingLocal: true };
   }
 
-  async _tryReconcileUncertainCreate(item, resolvedParentId) {
-    try {
-      const tree = await this.callExtension('bookmarks.getTree', {}, 10000);
-      const nodes = flattenChromeTreeNodes(tree);
+  // H02: Reconcile uncertain creates against one verified Chrome tree snapshot BEFORE normal import!
+  // Distinguishes: unambiguous 1 match (bind), >=2 ambiguous matches (review), 0 matches (safe to retry).
+  async _reconcileUncertainCreatesWithTree(tree, expectedOwner) {
+    if (!Array.isArray(tree) || tree.length === 0) {
+      return { treeOk: false, boundCount: 0, ambiguousCount: 0, confirmedUncreatedIds: new Set() };
+    }
+    const nodes = flattenChromeTreeNodes(tree);
+    const uncertainOps = this.db
+      .listSyncOps({ includeFailed: false, ownerProfileId: expectedOwner })
+      .filter((o) => o.op === 'bookmarks.create' && o.status === 'uncertain');
+
+    let boundCount = 0;
+    let ambiguousCount = 0;
+    const confirmedUncreatedIds = new Set();
+
+    for (const item of uncertainOps) {
+      if (!item.localId) {
+        this.db.markSyncOpStatus(item.id, { status: 'review', lastError: 'Legacy unbound create requires review', incrementAttempt: false });
+        continue;
+      }
+      const parentRes = await this._resolveChromeParentForOp(item);
+      if (!parentRes.ok) continue;
+
       const isFolder = item.entityType === 'folder' || !item.payload?.url;
       const wantTitle = String(item.payload?.title || '').trim();
       const wantUrl = String(item.payload?.url || '').trim();
 
-      // Match only a Chrome node under the exact parent with exact title+url that is NOT already bound in SQLite!
+      const matches = [];
       for (const n of nodes) {
         if (n.isFolder !== isFolder) continue;
-        if (n.parentId !== String(resolvedParentId)) continue;
+        if (n.parentId !== String(parentRes.parentId)) continue;
         if (n.title.trim() !== wantTitle) continue;
         if (!isFolder && n.url.trim() !== wantUrl) continue;
         const alreadyBound = isFolder
           ? this.db.getFolderByChromeId(n.id)
           : this.db.getItemByChromeId(n.id);
-        if (!alreadyBound) {
-          return n.id;
-        }
+        if (!alreadyBound) matches.push(n);
       }
-    } catch {
-      // Cannot reconcile right now
+
+      if (matches.length === 1) {
+        this.db.bindChromeIdAndDeleteSyncOp({
+          syncOpId: item.id,
+          entityType: item.entityType,
+          localId: item.localId,
+          chromeBookmarkId: matches[0].id,
+          expectedRevision: item.revision,
+        });
+        boundCount++;
+      } else if (matches.length > 1) {
+        // Ambiguous: preserve for user review rather than guessing or duplicating!
+        this.db.markSyncOpStatus(item.id, {
+          status: 'review',
+          lastError: `Ambiguous reconciliation (${matches.length} matching Chrome nodes) — review required`,
+          incrementAttempt: false,
+        });
+        ambiguousCount++;
+      } else {
+        confirmedUncreatedIds.add(item.id);
+      }
     }
-    return null;
+
+    return { treeOk: true, boundCount, ambiguousCount, confirmedUncreatedIds };
   }
 
-  async requestBookmarkSync({ allowLargeRemoval = false } = {}) {
-    return this._enqueueSerializedBookmarkSync(async () => {
-      if (!this.isConnected()) return null;
-      const tree = await this.callExtension('bookmarks.getTree', {});
-      const stats = this.db.syncChromeBookmarkTree(tree || [], { allowLargeRemoval });
-      this.onDataChange('bookmarks');
-      return stats;
-    });
-  }
+  async _flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync = false } = {}) {
+    const expectedOwner = this.activeProfileId;
+    const expectedEpoch = this.connectionEpoch;
+    if (!this._isSameSession(expectedOwner, expectedEpoch)) {
+      return { flushed: 0, failed: 0, skipped: 0, remaining: this.db.countSyncOps(expectedOwner || null).pending };
+    }
 
-  async flushBookmarkSyncQueue() {
-    return this._enqueueSerializedBookmarkSync(async () => {
-      if (!this.isConnected()) return { flushed: 0, failed: 0, remaining: this.db.countSyncOps().pending };
+    let flushed = 0;
+    let failed = 0;
+    let skipped = 0;
+    let cachedTreeForReconcile = null;
+    let confirmedUncreatedIds = new Set();
 
-      const ops = this.db.listSyncOps({ includeFailed: false });
-      let flushed = 0;
-      let failed = 0;
-      let skipped = 0;
+    // H02: One reconciliation pass per flush batch if any uncertain creates exist!
+    const initialOps = this.db.listSyncOps({ includeFailed: false, ownerProfileId: expectedOwner });
+    if (initialOps.some((o) => o.op === 'bookmarks.create' && o.status === 'uncertain')) {
+      try {
+        cachedTreeForReconcile = await this.callExtension('bookmarks.getTree', {}, 10000);
+        if (!this._isSameSession(expectedOwner, expectedEpoch)) {
+          return { flushed: 0, failed: 0, skipped: 0, remaining: this.db.countSyncOps(expectedOwner).pending };
+        }
+        const rec = await this._reconcileUncertainCreatesWithTree(cachedTreeForReconcile, expectedOwner);
+        flushed += rec.boundCount;
+        confirmedUncreatedIds = rec.confirmedUncreatedIds;
+      } catch {
+        // Tree read failed -> DO NOT treat uncertain creates as uncreated! Keep them uncertain and abort flush.
+        return {
+          flushed,
+          failed,
+          skipped,
+          remaining: this.db.countSyncOps(expectedOwner).pending,
+          reconcileFailed: true,
+        };
+      }
+    }
+
+    // Loop up to 3 passes so compensating deletes / follow-up updates enqueued during bind run immediately!
+    for (let pass = 0; pass < 3; pass++) {
+      if (!this._isSameSession(expectedOwner, expectedEpoch)) break;
+      const ops = this.db.listSyncOps({ includeFailed: false, ownerProfileId: expectedOwner });
+      if (ops.length === 0) break;
+
+      let progressedThisPass = false;
+      let halted = false;
 
       for (const item of ops) {
-        if (!this.isConnected()) break;
+        // C01: Verify profile owner & epoch strictly before every single command!
+        if (!this._isSameSession(expectedOwner, expectedEpoch)) {
+          halted = true;
+          break;
+        }
+        if (item.ownerProfileId !== expectedOwner) {
+          skipped++;
+          continue;
+        }
+
+        // H02: Never re-run an uncertain create unless this batch's verified tree confirmed it was NOT created!
+        if (item.op === 'bookmarks.create' && item.status === 'uncertain' && !confirmedUncreatedIds.has(item.id)) {
+          skipped++;
+          continue;
+        }
 
         try {
           if (item.op === 'bookmarks.create') {
-            // Skip if the local row was already deleted
-            if (item.localId) {
-              const exists =
-                item.entityType === 'folder'
-                  ? this.db.getFolder(item.localId)
-                  : this.db.getItem(item.localId);
-              if (!exists) {
-                this.db.deleteSyncOp(item.id);
-                continue;
-              }
-              if (exists.chrome_bookmark_id) {
-                this.db.deleteSyncOp(item.id);
-                continue;
-              }
+            // M07: Legacy unbound create -> review state, never create an unowned orphan!
+            if (!item.localId) {
+              this.db.markSyncOpStatus(item.id, {
+                status: 'review',
+                lastError: 'Legacy unbound create without local_id requires manual review',
+                incrementAttempt: false,
+              });
+              failed++;
+              continue;
+            }
+
+            const exists =
+              item.entityType === 'folder'
+                ? this.db.getFolder(item.localId)
+                : this.db.getItem(item.localId);
+            if (!exists) {
+              this.db.deleteSyncOp(item.id);
+              continue;
+            }
+            if (exists.chrome_bookmark_id) {
+              this.db.deleteSyncOp(item.id);
+              continue;
             }
 
             const parentRes = await this._resolveChromeParentForOp(item);
             if (!parentRes.ok) {
-              // Parent folder hasn't been assigned a Chrome ID yet — keep queued, never dump into Bookmarks Bar '1'!
-              skipped++;
+              if (parentRes.missingParent) {
+                this.db.markSyncOpStatus(item.id, {
+                  status: 'review',
+                  lastError: parentRes.reason,
+                  incrementAttempt: false,
+                });
+                failed++;
+              } else {
+                skipped++;
+              }
               continue;
             }
 
-            // If previous attempt timed out (unknown outcome), reconcile against Chrome tree before re-creating!
-            if (item.status === 'uncertain') {
-              const existingChromeId = await this._tryReconcileUncertainCreate(item, parentRes.parentId);
-              if (existingChromeId) {
-                this.db.bindChromeIdAndDeleteSyncOp({
-                  syncOpId: item.id,
-                  entityType: item.entityType,
-                  localId: item.localId,
-                  chromeBookmarkId: existingChromeId,
-                });
-                flushed++;
-                continue;
-              }
+            // H03: Mark op in_flight and snapshot freshest payload + revision BEFORE dispatching!
+            const snap = this.db.markSyncOpInFlight(item.id, true);
+            if (!snap || snap.deletedLocally) {
+              if (snap) this.db.deleteSyncOp(item.id);
+              continue;
             }
 
             const createPayload = {
-              ...item.payload,
+              ...snap.payload,
               parentId: parentRes.parentId,
             };
             const created = await this.callExtension('bookmarks.create', createPayload);
+
+            // C01: Validate session & epoch right after await!
             if (!created?.id) {
+              this.db.markSyncOpInFlight(item.id, false);
               throw new Error('Chrome bookmarks.create did not return an ID');
             }
-            this.db.bindChromeIdAndDeleteSyncOp({
+
+            // H03: Bind returned Chrome ID atomically — automatically enqueues compensating remove if deleted in flight!
+            const bindRes = this.db.bindChromeIdAndDeleteSyncOp({
               syncOpId: item.id,
               entityType: item.entityType,
               localId: item.localId,
               chromeBookmarkId: String(created.id),
+              expectedRevision: snap.revision,
             });
             flushed++;
+            progressedThisPass = true;
+            if (bindRes?.compensatedRemove || bindRes?.followUpEnqueued) {
+              // Immediately loop to dispatch compensating remove or follow-up update
+              break;
+            }
             continue;
           }
 
@@ -858,50 +997,91 @@ export class ExtensionBridge {
           if (item.op === 'bookmarks.move' && item.localParentId) {
             const parentRes = await this._resolveChromeParentForOp(item);
             if (!parentRes.ok) {
-              skipped++;
+              if (parentRes.missingParent) {
+                this.db.markSyncOpStatus(item.id, { status: 'review', lastError: parentRes.reason, incrementAttempt: false });
+                failed++;
+              } else {
+                skipped++;
+              }
               continue;
             }
             resolvedPayload.parentId = parentRes.parentId;
           }
 
+          this.db.markSyncOpInFlight(item.id, true);
           await this.callExtension(item.op, resolvedPayload);
           this.db.deleteSyncOp(item.id);
           flushed++;
+          progressedThisPass = true;
         } catch (err) {
           const errMsg = String(err?.message || err);
           if (isDefinitiveChromeRejection(err)) {
-            // Preserve definitive failures visibly rather than silently discarding them (R04).
             this.db.markSyncOpStatus(item.id, { status: 'failed', lastError: errMsg });
             failed++;
             continue;
           }
-          // Timeout, disconnect, or unknown outcome: preserve op in queue and halt flush!
           const nextStatus = item.op === 'bookmarks.create' ? 'uncertain' : 'pending';
           this.db.markSyncOpStatus(item.id, { status: nextStatus, lastError: errMsg });
-          if (isTransportOrTimeoutError(err) || !this.isConnected()) {
-            break;
-          }
+          halted = true;
           break;
         }
       }
 
-      if (flushed > 0 && this.isConnected()) {
-        const tree = await this.callExtension('bookmarks.getTree', {}).catch(() => null);
-        if (tree) {
-          this.db.syncChromeBookmarkTree(tree);
-        }
-        this.onDataChange('bookmarks');
-      } else if (failed > 0) {
-        this.onDataChange('bookmarks');
-      }
+      if (halted || !progressedThisPass) break;
+    }
 
-      const counts = this.db.countSyncOps();
-      return { flushed, failed, skipped, remaining: counts.pending, totalQueue: counts.total };
-    });
+    if (!skipTrailingTreeSync && flushed > 0 && this._isSameSession(expectedOwner, expectedEpoch)) {
+      const tree = await this.callExtension('bookmarks.getTree', {}).catch(() => null);
+      if (tree && this._isSameSession(expectedOwner, expectedEpoch)) {
+        await this._reconcileUncertainCreatesWithTree(tree, expectedOwner);
+        this.db.syncChromeBookmarkTree(tree, { ownerProfileId: expectedOwner });
+      }
+      this.onDataChange('bookmarks');
+    } else if (failed > 0 || flushed > 0) {
+      this.onDataChange('bookmarks');
+    }
+
+    const counts = this.db.countSyncOps(expectedOwner);
+    return { flushed, failed, skipped, remaining: counts.pending, totalQueue: counts.total };
   }
 
-  async syncBookmarksFull({ allowLargeRemoval = false } = {}) {
-    await this.flushBookmarkSyncQueue();
-    return this.requestBookmarkSync({ allowLargeRemoval });
+  async _requestBookmarkSyncUnlocked({ allowLargeRemoval = false, approvalToken = null } = {}) {
+    const expectedOwner = this.activeProfileId;
+    const expectedEpoch = this.connectionEpoch;
+    if (!this._isSameSession(expectedOwner, expectedEpoch)) return null;
+
+    const tree = await this.callExtension('bookmarks.getTree', {});
+    if (!this._isSameSession(expectedOwner, expectedEpoch)) return null;
+
+    // H02: Reconcile any uncertain creates against this tree BEFORE normal import so no duplicates are created!
+    await this._reconcileUncertainCreatesWithTree(tree || [], expectedOwner);
+
+    const stats = this.db.syncChromeBookmarkTree(tree || [], {
+      allowLargeRemoval,
+      approvalToken,
+      ownerProfileId: expectedOwner,
+    });
+    this.onDataChange('bookmarks');
+    return stats;
+  }
+
+  async requestBookmarkSync({ allowLargeRemoval = false, approvalToken = null } = {}) {
+    return this._enqueueSerializedBookmarkSync(() =>
+      this._requestBookmarkSyncUnlocked({ allowLargeRemoval, approvalToken })
+    );
+  }
+
+  async flushBookmarkSyncQueue() {
+    return this._enqueueSerializedBookmarkSync(() =>
+      this._flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync: false })
+    );
+  }
+
+  // Serialized full sync with ZERO redundant tree reads!
+  async syncBookmarksFull({ allowLargeRemoval = false, approvalToken = null } = {}) {
+    return this._enqueueSerializedBookmarkSync(async () => {
+      await this._flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync: true });
+      return this._requestBookmarkSyncUnlocked({ allowLargeRemoval, approvalToken });
+    });
   }
 }

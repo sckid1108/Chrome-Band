@@ -80,80 +80,124 @@ try {
 
   $stagedDist = Join-Path $stageRoot 'dist'
   $stagedExe = Join-Path $stagedDist 'chrome-band.exe'
-  if (-not (Test-Path $stagedExe)) {
-    throw "Expected compiled binary not found at $stagedExe"
+  $stagedRes = Join-Path $stagedDist 'resources'
+  $repoExt = Join-Path $repoRoot 'extension'
+
+  # M06: Verify complete staged artifact inventory BEFORE touching destination dist
+  $requiredArtifacts = @(
+    $stagedExe,
+    (Join-Path $stagedRes 'ai\transformers.min.js'),
+    (Join-Path $stagedRes 'ai\models\Xenova\bge-small-en-v1.5\onnx\model_quantized.onnx'),
+    (Join-Path $stagedRes 'ai\models\Xenova\flan-t5-small\onnx\decoder_model_merged_quantized.onnx'),
+    (Join-Path $repoExt 'manifest.json'),
+    (Join-Path $repoExt 'background.js'),
+    (Join-Path $repoExt 'popup.js')
+  )
+  foreach ($reqPath in $requiredArtifacts) {
+    if (-not (Test-Path $reqPath)) {
+      throw "Staged build verification failed: missing required artifact $reqPath"
+    }
+  }
+  if ((Get-Item $stagedExe).Length -lt 1048576) {
+    throw "Staged build verification failed: chrome-band.exe is unexpectedly small ($((Get-Item $stagedExe).Length) bytes)"
   }
   if (Test-Path (Join-Path $stagedDist 'data')) {
     Remove-Item -Path (Join-Path $stagedDist 'data') -Recurse -Force
   }
 
-  # 4. Publish verified artifacts without touching existing portable data directory!
+  # 4. Acquire exclusive publication lock & perform transactional multi-artifact swap (never touching $targetDistDir/data)
   New-Item -ItemType Directory -Force -Path $targetDistDir | Out-Null
+  $lockPath = Join-Path $targetDistDir '.build.lock'
+  $lockStream = $null
+  try {
+    $lockStream = [System.IO.File]::Open(
+      $lockPath,
+      [System.IO.FileMode]::OpenOrCreate,
+      [System.IO.FileAccess]::ReadWrite,
+      [System.IO.FileShare]::None
+    )
+  } catch {
+    throw "Another build is currently publishing to $targetDistDir (could not acquire $lockPath): $_"
+  }
 
-  # Copy executable via temp-then-replace in target dir so a failed copy leaves prior exe intact
   $targetExe = Join-Path $targetDistDir 'chrome-band.exe'
   $pendingExe = Join-Path $targetDistDir "chrome-band.exe.new-$stageId"
+  $oldExe = Join-Path $targetDistDir "chrome-band.exe.old-$stageId"
+
+  $targetRes = Join-Path $targetDistDir 'resources'
+  $pendingRes = Join-Path $targetDistDir "resources.new-$stageId"
+  $oldRes = Join-Path $targetDistDir "resources.old-$stageId"
+
+  $targetExt = Join-Path $targetDistDir 'extension'
+  $pendingExt = Join-Path $targetDistDir "extension.new-$stageId"
+  $oldExt = Join-Path $targetDistDir "extension.old-$stageId"
+
+  $swapPlan = @(
+    @{ Name = 'chrome-band.exe'; Target = $targetExe; Pending = $pendingExe; Backup = $oldExe; IsDir = $false },
+    @{ Name = 'resources'; Target = $targetRes; Pending = $pendingRes; Backup = $oldRes; IsDir = $true },
+    @{ Name = 'extension'; Target = $targetExt; Pending = $pendingExt; Backup = $oldExt; IsDir = $true }
+  )
+
   try {
+    # Phase A: Pre-stage all new artifacts into destination dir without modifying any live artifact
     Copy-Item -Path $stagedExe -Destination $pendingExe -Force
-    Move-Item -Path $pendingExe -Destination $targetExe -Force
-  } catch {
-    if (Test-Path $pendingExe) { Remove-Item -Path $pendingExe -Force -ErrorAction SilentlyContinue }
-    throw "Failed to publish chrome-band.exe (is Chrome-Band currently running in System Tray?): $_"
-  }
+    Copy-Item -Path $stagedRes -Destination $pendingRes -Recurse -Force
+    Copy-Item -Path $repoExt -Destination $pendingExt -Recurse -Force
 
-  # Sync resources/ beside exe (never touching $targetDistDir/data)
-  $stagedRes = Join-Path $stagedDist 'resources'
-  if (Test-Path $stagedRes) {
-    $targetRes = Join-Path $targetDistDir 'resources'
-    $nextRes = Join-Path $targetDistDir "resources.new-$stageId"
-    $oldRes = Join-Path $targetDistDir "resources.old-$stageId"
-    Copy-Item -Path $stagedRes -Destination $nextRes -Recurse -Force
-    if (Test-Path $targetRes) {
-      Move-Item -Path $targetRes -Destination $oldRes -Force
-    }
+    # Phase B: Transactional swap with coordinated full rollback across exe + resources + extension
+    $movedToBackup = @()
+    $activated = @()
     try {
-      Move-Item -Path $nextRes -Destination $targetRes -Force
-      if (Test-Path $oldRes) {
-        Remove-Item -Path $oldRes -Recurse -Force -ErrorAction SilentlyContinue
+      foreach ($item in $swapPlan) {
+        if (Test-Path $item.Target) {
+          Move-Item -Path $item.Target -Destination $item.Backup -Force
+          $movedToBackup += $item
+        }
+      }
+      foreach ($item in $swapPlan) {
+        Move-Item -Path $item.Pending -Destination $item.Target -Force
+        $activated += $item
       }
     } catch {
-      if (-not (Test-Path $targetRes) -and (Test-Path $oldRes)) {
-        Move-Item -Path $oldRes -Destination $targetRes -Force -ErrorAction SilentlyContinue
+      $swapErr = $_
+      # Roll back any newly activated targets first
+      for ($i = $activated.Count - 1; $i -ge 0; $i--) {
+        $item = $activated[$i]
+        if (Test-Path $item.Target) {
+          Remove-Item -Path $item.Target -Recurse:$item.IsDir -Force -ErrorAction SilentlyContinue
+        }
       }
-      if (Test-Path $nextRes) {
-        Remove-Item -Path $nextRes -Recurse -Force -ErrorAction SilentlyContinue
+      # Restore all backed-up previous targets
+      for ($i = $movedToBackup.Count - 1; $i -ge 0; $i--) {
+        $item = $movedToBackup[$i]
+        if ((Test-Path $item.Backup) -and (-not (Test-Path $item.Target))) {
+          Move-Item -Path $item.Backup -Destination $item.Target -Force -ErrorAction SilentlyContinue
+        }
       }
-      throw
+      throw "Atomic publish failed and rolled back cleanly (is Chrome-Band currently running in System Tray?): $swapErr"
+    }
+
+    # Phase C: Clean up old backups only after every artifact activated cleanly
+    foreach ($item in $swapPlan) {
+      if (Test-Path $item.Backup) {
+        Remove-Item -Path $item.Backup -Recurse:$item.IsDir -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    Write-Host "==> Published verified $Mode build atomically to $targetDistDir (portable data untouched)."
+  } finally {
+    foreach ($p in @($pendingExe, $pendingRes, $pendingExt)) {
+      if (Test-Path $p) {
+        Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+    if ($lockStream) {
+      $lockStream.Dispose()
+    }
+    if (Test-Path $lockPath) {
+      Remove-Item -Path $lockPath -Force -ErrorAction SilentlyContinue
     }
   }
-
-  # Sync portable Chrome extension/ folder beside chrome-band.exe so "Open Extension Folder" works out of the box
-  $repoExt = Join-Path $repoRoot 'extension'
-  if (Test-Path $repoExt) {
-    $targetExt = Join-Path $targetDistDir 'extension'
-    $nextExt = Join-Path $targetDistDir "extension.new-$stageId"
-    $oldExt = Join-Path $targetDistDir "extension.old-$stageId"
-    Copy-Item -Path $repoExt -Destination $nextExt -Recurse -Force
-    if (Test-Path $targetExt) {
-      Move-Item -Path $targetExt -Destination $oldExt -Force
-    }
-    try {
-      Move-Item -Path $nextExt -Destination $targetExt -Force
-      if (Test-Path $oldExt) {
-        Remove-Item -Path $oldExt -Recurse -Force -ErrorAction SilentlyContinue
-      }
-    } catch {
-      if (-not (Test-Path $targetExt) -and (Test-Path $oldExt)) {
-        Move-Item -Path $oldExt -Destination $targetExt -Force -ErrorAction SilentlyContinue
-      }
-      if (Test-Path $nextExt) {
-        Remove-Item -Path $nextExt -Recurse -Force -ErrorAction SilentlyContinue
-      }
-      throw
-    }
-  }
-
-  Write-Host "==> Published verified $Mode build to $targetDistDir (portable data untouched)."
 } finally {
   if (Test-Path $stageRoot) {
     Remove-Item -Path $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
