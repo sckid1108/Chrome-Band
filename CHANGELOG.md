@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-16
+
+### Added
+- **Live Chrome RAM Telemetry Card (Option A + RAM Chip SVG)**:
+  - Native Windows `kernel32.dll` FFI telemetry (`app/src/backend/chrome-memory.js`) showing total Chrome Private Commit and Working Set in binary **GiB** (`x.xx GiB`) with a color-coded RAM stick SVG icon, physical RAM bar, process/discarded counts, neutral delta-vs-peak badge, and 1-click **Zzz Discard** button — zero child process spawns and zero new Chrome extension permissions.
+- **Settings → Bookmark Sync Queue & Review UI (`H03`)**:
+  - Separate `Review`, `Failed`, `Uncertain`, and `Pending` count badges, per-item queue inspection list (owner, op, target, error), scoped **Dismiss** with SQLite audit logging (`sync_resolution_log`), and truthful retry reporting.
+- **Chrome Web Store Privacy Policy**:
+  - Added `docs/privacypolicy.html` (and footer link in `docs/index.html`) documenting zero data collection/transmission, local `127.0.0.1` loopback processing, every extension permission, and Chrome Web Store Limited Use compliance.
+
+### Security & Reliability Hardening (Software Review v3)
+- **No Guessed Compensating Deletion (`C01`)**: Separated confirmed create IDs from reconciled name/URL matches so a local delete during an uncertain create never issues `bookmarks.remove`/`bookmarks.removeTree`; confirmed folder deletes now re-read via `bookmarks.getSubTree` and refuse automatic `removeTree` if the folder acquired children.
+- **Ownerless Legacy Mutation Quarantine (`C02`)**: Quarantined ownerless remote-ID mutations (`remove`, `removeTree`, `update`, `move`) to `'review'` and made initial pairing + local-only create adoption one atomic transaction (`pairInitialProfileAtomic`).
+- **Shared Pre-Reconciliation Tree Validator (`H01`)**: Extracted `validateAndIndexChromeBookmarkTree` (`app/src/backend/bookmark-tree.js`) with single-pass `O(N)` indexing run before both reconciliation and import so partial/malformed trees never trigger duplicate creates.
+- **Lossless Transactional Profile Archive (`H02`)**: Archived and restored all irreplaceable child tables (`snapshots` across all URL revisions, `watch_baselines`, full `watch_configs`, tags, snooze/health metadata, and topological folders) inside a single atomic `switchPairedProfileAtomic` transaction.
+- **Conditional Scanner Completion (`M01`)**: Guarded every scanner success, HTTP error, exception, selector-miss, and health-check write against `url_revision`, `url`, and `watch_configs.enabled` in SQLite.
+- **Live Re-Verified Bulk Tab Discard (`M02`)**: Sent `expectedTabs` in bounded batches of 25; Chrome re-checks pinned, active, audible, discarded, and navigating state immediately before every `tabs.discard`.
+- **Honest Telemetry Accounting (`M03`)**: Invalid snapshot handles return `available: false` (`snapshot-failed`) rather than `0 GiB`; `privateBytes` and `workingSetBytes` remain strictly separate, partial samples are excluded from peak tracking, and units are labeled in binary GiB.
+- **Isolated Concurrent Session Restore Checkpoints (`M04`)**: Stored each restore under its own `cb_restore_op_${opId}` key with a `tabDigest` and `resumePersisted` status so concurrent restores never overwrite each other.
+- **Manifest-Driven Packaging & Verified Rollback (`M05`, `M06`)**: Validated all 16 AI runtime files (including FLAN encoder + decoder and ORT WASM), copied only the 13 declared extension runtime files (excluding stray `.zip` / `.input.css` files), and added a pre-swap SHA-256 `.swap-journal.json` with error-capturing verified rollback.
+- **Automated Regression Suite (`H04`)**: Expanded `pnpm test` to **35 passing tests**, including relative-import resolution checks and all Review v3 Appendix A probes.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added
@@ -61,5 +83,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Automated Regression Suite**:
   - Includes **25 passing automated regression tests** (`pnpm test` / `scripts/test-review-fixes.mjs`) covering R01–R18, C01, H01–H07, M01–M07, Appendix A probes, and a real `extension/background.js` VM harness.
 
-[Unreleased]: https://github.com/sckid1108/Chrome-Band/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/sckid1108/Chrome-Band/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/sckid1108/Chrome-Band/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/sckid1108/Chrome-Band/releases/tag/v0.8.0
