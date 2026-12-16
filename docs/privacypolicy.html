@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — Chrome-Band</title>
+  <meta name="description" content="Privacy Policy for the Chrome-Band Chrome Extension and Windows Desktop Companion. Zero data collection, zero transmission, 100% local-first." />
+  <link rel="icon" href="assets/logo.png" type="image/png" />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-subtle: #f1f5f9;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --primary: #1d63ed;
+      --primary-hover: #1550c7;
+      --primary-soft: rgba(29, 99, 237, 0.09);
+      --success: #059669;
+      --success-soft: rgba(5, 150, 105, 0.1);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --radius: 14px;
+      --radius-sm: 9px;
+      --max-w: 880px;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --bg-elev: #111827;
+      --bg-subtle: #1e293b;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --border: #1f2937;
+      --border-strong: #334155;
+      --primary: #3b82f6;
+      --primary-hover: #60a5fa;
+      --primary-soft: rgba(59, 130, 246, 0.16);
+      --success: #34d399;
+      --success-soft: rgba(52, 211, 153, 0.14);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body { margin: 0; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      height: 64px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.015em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 0.88rem;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      color: var(--text);
+      cursor: pointer;
+      transition: background 140ms ease;
+    }
+    .btn:hover { background: var(--bg-subtle); text-decoration: none; }
+
+    main {
+      padding: 44px 0 64px;
+    }
+
+    .policy-hero {
+      margin-bottom: 28px;
+    }
+
+    .policy-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--success-soft);
+      color: var(--success);
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: clamp(1.75rem, 3vw, 2.3rem);
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+    }
+
+    .meta {
+      color: var(--text-muted);
+      font-size: 0.92rem;
+      margin: 0;
+    }
+
+    .summary-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--success);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      margin: 24px 0 32px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .summary-card h2 {
+      margin: 0 0 8px;
+      font-size: 1.08rem;
+      color: var(--success);
+    }
+
+    .summary-card p {
+      margin: 0;
+      color: var(--text);
+    }
+
+    .policy-section {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px 26px;
+      margin-bottom: 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .policy-section h2 {
+      margin: 0 0 12px;
+      font-size: 1.2rem;
+      letter-spacing: -0.015em;
+    }
+
+    .policy-section p {
+      margin: 0 0 12px;
+      color: var(--text);
+    }
+    .policy-section p:last-child { margin-bottom: 0; }
+
+    .policy-section ul {
+      margin: 8px 0 12px;
+      padding-left: 22px;
+    }
+    .policy-section li {
+      margin-bottom: 6px;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--bg-subtle);
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin-top: 12px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-subtle);
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 24px 0 36px;
+      color: var(--text-muted);
+      font-size: 0.88rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="index.html">
+        <img src="assets/logo.png" alt="Chrome-Band logo" />
+        <span>Chrome-Band</span>
+      </a>
+      <div class="nav-actions">
+        <a class="btn" href="index.html">← Back to Home</a>
+        <a class="btn" href="https://github.com/sckid1108/Chrome-Band" target="_blank" rel="noopener">GitHub</a>
+        <button id="themeToggle" class="btn" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">🌙</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="policy-hero">
+      <div class="policy-badge">100% Local-First · Zero Data Collection</div>
+      <h1>Chrome-Band Privacy Policy</h1>
+      <p class="meta">
+        Applies to the <strong>Chrome-Band Chrome Extension</strong> and the <strong>Chrome-Band Windows Desktop Application</strong>.<br />
+        Effective Date: December 16, 2026 &nbsp;·&nbsp; Last Updated: December 16, 2026
+      </p>
+    </div>
+
+    <div class="summary-card">
+      <h2>Short Summary</h2>
+      <p>
+        <strong>We do not collect, store on external servers, sell, share, or transmit any user data whatsoever.</strong>
+        Chrome-Band has no user accounts, no cloud backend, no analytics, no telemetry, and no advertising or tracking SDKs.
+        Every tab, bookmark, session, note, snapshot, and local AI summary stays exclusively on your own computer.
+      </p>
+    </div>
+
+    <section class="policy-section">
+      <h2>1. Data We Collect &amp; Transmit</h2>
+      <p>
+        <strong>None.</strong> Chrome-Band does not collect or transmit personally identifiable information, browsing history,
+        open tab lists, bookmarks, webpage content, highlights, notes, IP addresses, device identifiers, crash reports, or usage analytics
+        to the developer or to any third-party server.
+      </p>
+      <p>
+        The developer does not operate any remote servers, databases, or APIs that receive data from Chrome-Band.
+      </p>
+    </section>
+
+    <section class="policy-section">
+      <h2>2. How Data Is Processed Locally (Single Purpose)</h2>
+      <p>
+        Chrome-Band's single purpose is to help you offload and organize open Chrome tabs, manage and synchronize Chrome bookmarks,
+        save and restore tab sessions, optionally monitor pages you choose for updates, and summarize or search your saved links locally.
+      </p>
+      <ul>
+        <li>
+          <strong>Local Loopback Bridge (<code>127.0.0.1</code> only):</strong> The Chrome extension communicates strictly with the
+          Chrome-Band desktop app running on your own machine over the local loopback address (<code>http://127.0.0.1</code> / <code>ws://127.0.0.1</code>),
+          authenticated with a random pairing token generated locally on your device. This traffic never leaves your computer.
+        </li>
+        <li>
+          <strong>Local Storage Only:</strong> Your saved links, folders, bookmarks, notes, sessions, snapshots, and vector embeddings are stored
+          solely inside your local portable SQLite database (<code>./data/chrome-band.sqlite</code>) and Chrome's local extension storage
+          (<code>chrome.storage.local</code> / <code>chrome.storage.session</code>).
+        </li>
+        <li>
+          <strong>100% On-Device AI:</strong> Optional summarization and semantic search run entirely on your own device using Chrome's
+          Built-in Summarizer API (Gemini Nano) and/or locally packaged ONNX models (<code>bge-small-en-v1.5</code> and <code>flan-t5-small</code>).
+          No page text, queries, or summaries are ever sent to external AI services.
+        </li>
+      </ul>
+    </section>
+
+    <section class="policy-section">
+      <h2>3. Chrome Extension Permissions Explained</h2>
+      <p>
+        Chrome-Band requests only the permissions strictly required for its user-facing features. All data accessed via these permissions
+        is processed exclusively on your local machine:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Permission</th>
+              <th>Local-Only Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>tabs</code> &amp; <code>tabGroups</code></td>
+              <td>Display your open tabs and Tab Groups in the local Chrome-Band desktop app; focus, freeze (discard), stash, deduplicate, and save or restore window/group sessions at your request.</td>
+            </tr>
+            <tr>
+              <td><code>bookmarks</code></td>
+              <td>Synchronize your Chrome bookmarks and folders two-way with the local Chrome-Band Marks tree.</td>
+            </tr>
+            <tr>
+              <td><code>storage</code></td>
+              <td>Store your local bridge port, pairing token, local Chrome profile identifier, summarizer display preferences, and resumable session-restore progress locally inside Chrome.</td>
+            </tr>
+            <tr>
+              <td><code>alarms</code></td>
+              <td>Maintain the local loopback connection keep-alive and optional rolling 5-minute local crash-recovery snapshots.</td>
+            </tr>
+            <tr>
+              <td><code>activeTab</code> &amp; <code>scripting</code></td>
+              <td>Capture highlighted text when you stash a tab, extract readable page text when you explicitly click Summarize, run the user-initiated Visual Element Picker, or read an open tab's live DOM for a URL you explicitly added to the Scanner.</td>
+            </tr>
+            <tr>
+              <td><code>offscreen</code></td>
+              <td>Invoke Chrome's Built-in Summarizer API (Gemini Nano) locally on your device when requested.</td>
+            </tr>
+            <tr>
+              <td>Host permissions (<code>127.0.0.1</code>, <code>http://*/*</code>, <code>https://*/*</code>)</td>
+              <td>Connect to your local Chrome-Band desktop app on <code>127.0.0.1</code> and, only for URLs you explicitly choose to watch or archive, fetch page content directly from your device to that website.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="policy-section">
+      <h2>4. Direct Connections Initiated by You</h2>
+      <p>
+        While Chrome-Band never sends data to the developer or any third-party analytics/telemetry service, certain optional features
+        make direct requests from your computer to the websites you saved:
+      </p>
+      <ul>
+        <li>
+          <strong>URL Update Scanner &amp; Offline Reader:</strong> When you explicitly watch a URL or click refresh in the Offline Reader,
+          Chrome-Band fetches that specific URL directly from your machine to detect updates or save a local offline copy.
+        </li>
+        <li>
+          <strong>Offline Mode (Zero Background Network):</strong> You can enable <em>Offline Mode (Zero Background Network)</em> in
+          Chrome-Band Settings at any time to block all automatic background fetches.
+        </li>
+        <li>
+          <strong>Favicons &amp; Link-Health Checks:</strong> Third-party favicon lookups and automatic background link-health audits are
+          <strong>disabled by default</strong>. Private/local network hostnames are never queried externally.
+        </li>
+      </ul>
+    </section>
+
+    <section class="policy-section">
+      <h2>5. Third-Party Sharing &amp; Chrome Web Store Limited Use Compliance</h2>
+      <p>
+        Chrome-Band shares user data with <strong>zero</strong> third parties.
+      </p>
+      <p>
+        The use of information received from Google Chrome APIs strictly adheres to the
+        <a href="https://developer.chrome.com/docs/webstore/program-policies/policies" target="_blank" rel="noopener">Chrome Web Store Program Policies</a>,
+        including the <strong>Limited Use</strong> requirements:
+      </p>
+      <ul>
+        <li>User data is never transferred, sold, or disclosed to third parties, data brokers, or information resellers.</li>
+        <li>User data is never used for personalized, targeted, or behavioral advertising.</li>
+        <li>User data is never used to determine creditworthiness or for lending purposes.</li>
+        <li>No human (including the developer) ever reads or has access to your data, because all data remains solely on your local device.</li>
+      </ul>
+    </section>
+
+    <section class="policy-section">
+      <h2>6. Data Retention, Security &amp; Deletion</h2>
+      <p>
+        Because Chrome-Band stores all data exclusively on your device, you have complete control over retention and deletion:
+      </p>
+      <ul>
+        <li>To remove all extension data, uninstall the Chrome-Band extension from <code>chrome://extensions</code>.</li>
+        <li>To remove all desktop application data, delete the portable <code>./data/</code> folder next to <code>chrome-band.exe</code>.</li>
+        <li>You can rotate your local loopback pairing token at any time in Chrome-Band Settings.</li>
+      </ul>
+    </section>
+
+    <section class="policy-section">
+      <h2>7. Children's Privacy</h2>
+      <p>
+        Chrome-Band does not collect personal information from anyone, including children under the age of 13.
+      </p>
+    </section>
+
+    <section class="policy-section">
+      <h2>8. Changes to This Privacy Policy</h2>
+      <p>
+        If Chrome-Band's privacy practices ever change in a future release, we will update this page and its "Last Updated" date
+        prior to releasing the change, in accordance with Chrome Web Store policy. The full source code of Chrome-Band is publicly
+        auditable under the Apache License 2.0 on GitHub.
+      </p>
+    </section>
+
+    <section class="policy-section">
+      <h2>9. Contact</h2>
+      <p>
+        If you have any questions about this Privacy Policy or Chrome-Band's local-first architecture, please open an issue on GitHub:
+        <a href="https://github.com/sckid1108/Chrome-Band/issues" target="_blank" rel="noopener">https://github.com/sckid1108/Chrome-Band/issues</a>.
+      </p>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>Chrome-Band · Licensed under the <a href="https://github.com/sckid1108/Chrome-Band/blob/main/LICENSE" target="_blank" rel="noopener">Apache License, Version 2.0</a></span>
+      <span>
+        <a href="index.html">Home</a>
+        &nbsp;·&nbsp;
+        <a href="https://github.com/sckid1108/Chrome-Band" target="_blank" rel="noopener">GitHub Repository</a>
+        &nbsp;·&nbsp;
+        <a href="privacypolicy.html">Privacy Policy</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    const root = document.documentElement;
+    const themeBtn = document.getElementById('themeToggle');
+    const savedTheme = localStorage.getItem('cb-site-theme');
+    if (savedTheme === 'dark' || savedTheme === 'light') {
+      root.setAttribute('data-theme', savedTheme);
+      themeBtn.textContent = savedTheme === 'dark' ? '☀️' : '🌙';
+    }
+    themeBtn.addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('cb-site-theme', next);
+      themeBtn.textContent = next === 'dark' ? '☀️' : '🌙';
+    });
+  </script>
+</body>
+</html>
