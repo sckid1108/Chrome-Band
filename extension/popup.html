@@ -28,16 +28,16 @@
 
   <!-- Pairing Panel (auto-shown when unpaired) -->
   <section id="pairSection" class="card bg-base-100 border border-base-300 shadow-sm hidden">
-    <div class="card-body p-3 gap-2">
+    <div class="card-body p-3.5 gap-3">
       <div class="text-xs font-semibold">Pair with Chrome-Band App</div>
-      <p class="text-[11px] opacity-70">Open Chrome-Band → Settings, copy the Pairing Token, and paste it below.</p>
-      <div class="flex gap-2">
+      <p class="text-[11px] opacity-70 leading-relaxed">Open Chrome-Band → Settings, copy the Pairing Token, and paste it below.</p>
+      <div class="flex gap-2.5">
         <label class="form-control w-24">
-          <span class="label-text text-[11px] mb-1">Port</span>
+          <span class="label-text text-[11px]">Port</span>
           <input id="portInput" type="number" class="input input-xs input-bordered w-full" value="47821" title="Local Chrome-Band bridge port (default 47821)" />
         </label>
         <label class="form-control flex-1">
-          <span class="label-text text-[11px] mb-1">Pairing Token</span>
+          <span class="label-text text-[11px]">Pairing Token</span>
           <input id="tokenInput" type="password" class="input input-xs input-bordered w-full" placeholder="Paste token…" title="Saved locally so Chrome-Band auto-pairs on startup" />
         </label>
       </div>
@@ -83,7 +83,7 @@
 
   <!-- Active Tab Quick Capture -->
   <section id="captureSection" class="card bg-base-100 border border-base-300 shadow-sm">
-    <div class="card-body p-3 gap-2.5">
+    <div class="card-body p-3.5 gap-3">
       <div class="flex items-start gap-2">
         <img id="tabIcon" src="icons/icon32.png" alt="" class="w-5 h-5 rounded mt-0.5 shrink-0 bg-base-300" />
         <div class="min-w-0 flex-1">
@@ -105,7 +105,7 @@
       <input id="tagsInput" type="text" class="input input-xs input-bordered w-full" placeholder="Tags (comma separated, e.g. work, read)" title="Optional comma-separated tags for organizing this tab" />
 
       <!-- Opt-in Local AI Summarizer (off by default so quick stashes stay instant) -->
-      <div class="bg-base-200 border border-base-300 rounded-box p-2 space-y-1.5">
+      <div class="bg-base-200 border border-base-300 rounded-box p-2.5 space-y-2">
         <label class="flex items-center justify-between gap-2 cursor-pointer" title="Optional: generate a local 1-10 sentence summary with Chrome Built-in Gemini Nano before stashing (unchecked by default for instant stashes)">
           <span class="flex items-center gap-1.5 text-[11px] font-medium">
             <input id="summarizeToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" title="Check to summarize this page locally with Chrome Gemini Nano before stashing" />
@@ -142,7 +142,7 @@
 
   <!-- Session Actions -->
   <section class="card bg-base-100 border border-base-300 shadow-sm">
-    <div class="card-body p-2.5 gap-1.5">
+    <div class="card-body p-3 gap-2">
       <div class="text-[11px] font-semibold opacity-75 px-0.5">Save Session</div>
       <div class="flex gap-1.5">
         <button id="saveWindowBtn" class="btn btn-outline btn-xs flex-1" title="Save all tabs in the current Chrome window as a restorable Session">Save Window</button>

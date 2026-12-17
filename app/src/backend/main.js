@@ -22,13 +22,99 @@ let soundLibrary = null;
 let appRef = null;
 let tokenFilePath = null;
 let activePreviewWinId = null;
+let lastPreviewSpec = null;
 let previewSeq = 0;
 let activeReaderWinOpen = false;
 let pendingReaderState = null;
 let isWindowVisible = true;
 let initPromise = null;
+let shutdownPromise = null;
+const crashRecoveryHistory = new Map(); // windowId -> timestamps[]
 const pendingOfflineAi = new Map();
 let offlineAiSeq = 1;
+
+function isTransientWebViewDisconnect(err) {
+  const msg = String(err?.message || err || '');
+  return /RPC_E_DISCONNECTED|0x80010108|80010108|browser process|disconnected|closed|broken pipe/i.test(msg);
+}
+
+async function withWebViewRetry(fn, { delayMs = 250 } = {}) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isTransientWebViewDisconnect(err)) throw err;
+    await new Promise((r) => setTimeout(r, delayMs));
+    return fn();
+  }
+}
+
+function allowCrashRecovery(winId) {
+  const key = String(winId || 'main');
+  const now = Date.now();
+  const recent = (crashRecoveryHistory.get(key) || []).filter((ts) => now - ts < 60000);
+  if (recent.length >= 2) return false;
+  recent.push(now);
+  crashRecoveryHistory.set(key, recent);
+  return true;
+}
+
+function closeChildWebViewWindows(app) {
+  if (!app) return;
+  if (activeReaderWinOpen) {
+    try {
+      app.window('reader').close();
+    } catch {
+      // already closed
+    }
+    activeReaderWinOpen = false;
+  }
+  if (activePreviewWinId) {
+    try {
+      app.window(activePreviewWinId).close();
+    } catch {
+      // already closed
+    }
+    activePreviewWinId = null;
+  }
+  lastPreviewSpec = null;
+}
+
+async function shutdownCleanup(app) {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    closeChildWebViewWindows(app || appRef);
+    for (const [, entry] of pendingOfflineAi) {
+      clearTimeout(entry.timer);
+      try {
+        entry.reject(new Error('App shutting down'));
+      } catch {
+        // ignore
+      }
+    }
+    pendingOfflineAi.clear();
+    try {
+      scanner?.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      docking?.cleanup();
+    } catch {
+      // ignore
+    }
+    try {
+      await bridge?.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  })();
+  return shutdownPromise;
+}
 
 function callOfflineAiWorker(task, payload, timeoutMs = 120000) {
   if (!appRef) return Promise.reject(new Error('App window not ready for offline AI worker'));
@@ -425,13 +511,73 @@ export async function init(app) {
   await ensureInitialized(app);
 }
 
+export async function onQuit(app) {
+  await shutdownCleanup(app || appRef);
+}
+
+export function onNavigate(info, app) {
+  if (info?.kind !== 'crash') return;
+  const targetApp = app || appRef;
+  if (!targetApp || shutdownPromise) return;
+
+  const winId = String(info.window || 'main');
+  if (!allowCrashRecovery(winId)) return;
+
+  // WebView2 ProcessFailed (e.g. after Evergreen runtime update): recover once instead of leaving a dead pane
+  if (winId === 'reader') {
+    activeReaderWinOpen = false;
+    try {
+      targetApp.window('reader').close();
+    } catch {
+      // already gone
+    }
+    if (pendingReaderState?.itemId) {
+      const stateCopy = { ...pendingReaderState };
+      setTimeout(() => {
+        if (!shutdownPromise) {
+          api.openReaderWindow(stateCopy, targetApp).catch(() => {});
+        }
+      }, 300);
+    }
+    return;
+  }
+
+  if (winId === activePreviewWinId) {
+    const specCopy = lastPreviewSpec ? { ...lastPreviewSpec } : null;
+    activePreviewWinId = null;
+    try {
+      targetApp.window(winId).close();
+    } catch {
+      // already gone
+    }
+    if (specCopy?.url) {
+      setTimeout(() => {
+        if (!shutdownPromise) {
+          api.openLivePreview(specCopy, targetApp).catch(() => {});
+        }
+      }, 300);
+    }
+    return;
+  }
+
+  if (winId === 'main') {
+    setTimeout(() => {
+      if (shutdownPromise) return;
+      withWebViewRetry(() => {
+        try {
+          targetApp.window('main').eval('window.location.reload()');
+        } catch {
+          targetApp.show();
+        }
+      }).catch(() => {});
+    }, 300);
+  }
+}
+
 export async function onTray(id, app) {
   await ensureInitialized(app);
   if (id === 'quit') {
-    scanner?.stop();
-    docking?.cleanup();
-    await bridge.stop();
-    db.close();
+    await shutdownCleanup(app);
     app.quit();
     return;
   }
@@ -478,6 +624,7 @@ export function onWindowClosed(id) {
   }
   if (id && id === activePreviewWinId) {
     activePreviewWinId = null;
+    lastPreviewSpec = null;
     return;
   }
   if (!id || id === 'main') {
@@ -1412,12 +1559,14 @@ export const api = {
     }
 
     activeReaderWinOpen = true;
-    app.win.open('reader', {
-      page: 'reader.html',
-      title: `Offline Reader — ${entry.title || entry.domain || ''}`.slice(0, 100),
-      size: `${w}x${h}`,
-      minSize: '360x420',
-    });
+    await withWebViewRetry(() =>
+      app.win.open('reader', {
+        page: 'reader.html',
+        title: `Offline Reader — ${entry.title || entry.domain || ''}`.slice(0, 100),
+        size: `${w}x${h}`,
+        minSize: '360x420',
+      })
+    );
     return { opened: true, reused: false, width: w, height: h };
   },
 
@@ -1462,13 +1611,16 @@ export const api = {
 
     const winId = `preview_${++previewSeq}`;
     activePreviewWinId = winId;
+    lastPreviewSpec = { url: cleanUrl, title: String(title || '') };
     const shortTitle = title ? `Chrome-Band Preview — ${title}` : `Chrome-Band Preview — ${cleanUrl}`;
-    app.win.open(winId, {
-      page: cleanUrl,
-      title: shortTitle.slice(0, 100),
-      size: '980x720',
-      minSize: '480x360',
-    });
+    await withWebViewRetry(() =>
+      app.win.open(winId, {
+        page: cleanUrl,
+        title: shortTitle.slice(0, 100),
+        size: '980x720',
+        minSize: '480x360',
+      })
+    );
     return { opened: true, windowId: winId };
   },
 
@@ -1482,6 +1634,7 @@ export const api = {
       }
       activePreviewWinId = null;
     }
+    lastPreviewSpec = null;
     return { closed: true };
   },
 

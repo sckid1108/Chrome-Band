@@ -15,7 +15,7 @@
       <div class="min-w-0">
         <div class="font-semibold text-sm leading-tight tracking-tight flex items-center gap-1.5">
           <span>Chrome-Band</span>
-          <span class="badge badge-ghost badge-xs font-mono opacity-65">v0.8.1</span>
+          <span class="badge badge-ghost badge-xs font-mono opacity-65">v0.8.2</span>
         </div>
         <button id="bridgeStatusBtn" class="text-[11px] opacity-75 hover:opacity-100 flex items-center gap-1.5 truncate cursor-pointer" title="Click to open Settings &amp; Chrome Extension pairing">
           <span id="bridgeDot" class="inline-block w-2 h-2 rounded-full bg-warning"></span>
@@ -122,12 +122,12 @@
   <!-- Toast Stack -->
   <div id="toastStack" class="toast toast-bottom toast-end z-50 p-3 pointer-events-none"></div>
 
-  <!-- Right-Click Context Menu for Bookmark Tree -->
-  <ul id="treeContextMenu" class="hidden fixed z-50 menu menu-xs bg-base-100 border border-base-300 rounded-box shadow-xl w-44 p-1"></ul>
+  <!-- Right-Click Context Menu for Live, Inbox & Bookmark Trees -->
+  <ul id="treeContextMenu" class="hidden fixed z-50 menu menu-xs bg-base-100 border border-base-300 rounded-box shadow-xl w-52 p-1.5 max-h-[85vh] overflow-y-auto band-scroll"></ul>
 
   <!-- Settings & Extension Pairing Modal -->
   <dialog id="settingsModal" class="modal">
-    <div class="modal-box max-w-sm p-4 space-y-3 max-h-[88vh] overflow-y-auto band-scroll border border-base-300 shadow-xl">
+    <div class="modal-box max-w-sm p-4 space-y-4 max-h-[88vh] overflow-y-auto band-scroll border border-base-300 shadow-xl">
       <div class="flex items-center justify-between">
         <h3 class="font-bold text-base flex items-center gap-2">
           <img src="assets/bezel.png" alt="" class="w-5 h-5" />
@@ -136,8 +136,8 @@
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close Settings">✕</button></form>
       </div>
 
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
-        <div class="flex items-center justify-between">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">Chrome Extension Bridge</span>
           <span id="modalBridgeBadge" class="badge badge-xs badge-warning" title="Live WebSocket connection status">Disconnected</span>
         </div>
@@ -145,7 +145,7 @@
           Local endpoint: <code id="modalEndpoint" class="selectable font-mono text-primary" title="Localhost bridge address (zero Windows Registry edits)">127.0.0.1:47821</code>
         </div>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Pairing Token (saved automatically for startup auto-pair)</span>
+          <span class="label-text text-[11px]">Pairing Token (saved automatically for startup auto-pair)</span>
           <div class="join w-full">
             <input id="modalTokenInput" type="text" readonly class="input input-xs input-bordered join-item flex-1 font-mono selectable" title="Secret local token shared with the Chrome-Band extension" />
             <button id="copyTokenBtn" class="btn btn-primary btn-xs join-item" title="Copy Pairing Token to clipboard">Copy</button>
@@ -155,7 +155,7 @@
           <button id="regenTokenBtn" class="btn btn-ghost btn-xs text-warning" title="Generate a brand-new pairing token (your current token stays permanent unless you click this)">New Token</button>
           <button id="openExtensionFolderBtn" type="button" class="btn btn-outline btn-primary btn-xs" title="Opens chrome://extensions in Chrome and opens Windows Explorer to ./extension so you can drag-and-drop it in">📂 Open Extension Folder</button>
         </div>
-        <div class="text-[10px] opacity-70 bg-base-100 border border-base-300 rounded px-2 py-1.5 leading-relaxed">
+        <div class="text-[10px] opacity-70 bg-base-100 border border-base-300 rounded px-2.5 py-2 space-y-0.5 leading-relaxed">
           <div class="font-semibold mb-0.5">Portable Extension Install (No Store):</div>
           <div>1. Click <strong>Open Extension Folder</strong> above</div>
           <div>2. Turn on <strong>Developer mode</strong> in <code>chrome://extensions</code></div>
@@ -164,8 +164,8 @@
       </div>
 
       <!-- Desktop Banding Controls -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2.5 border border-base-300">
-        <div class="flex items-center justify-between">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
+        <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">Desktop Band Docking</span>
           <span id="modalDockStatus" class="badge badge-xs badge-ghost" title="Current desktop docking mode">Normal</span>
         </div>
@@ -177,7 +177,7 @@
         </div>
 
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Docking Style</span>
+          <span class="label-text text-[11px]">Docking Style</span>
           <select id="dockStyleSelect" class="select select-xs select-bordered w-full" title="Choose between True Windows AppBar (reserves space so Chrome never overlaps) or Floating Edge-Snap">
             <option value="appbar">True Windows AppBar (Reserves column — no overlap)</option>
             <option value="float">Floating Edge-Snap (Always on top over edges)</option>
@@ -185,7 +185,7 @@
         </label>
 
         <label class="form-control w-full">
-          <div class="flex items-center justify-between mb-1">
+          <div class="flex items-center justify-between">
             <span class="label-text text-[11px]">Docked Band Width</span>
             <span id="dockWidthReadout" class="text-[11px] font-mono opacity-80">380px</span>
           </div>
@@ -194,44 +194,44 @@
       </div>
 
       <!-- Alerts, Custom Sounds & Quiet Hours -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">Alerts, Sounds &amp; Quiet Hours</span>
           <button id="openSoundsDirBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" title="Open portable ./data/sounds/ folder to add custom .wav or .mp3 chimes">📂 Sounds</button>
         </div>
         <div id="customSoundsHint" class="text-[10px] opacity-65">Drop .wav/.mp3 files in ./data/sounds/ to use per-URL</div>
-        <label class="flex items-center justify-between cursor-pointer pt-0.5" title="Silence sounds, Windows toasts, and auto-opens during the quiet window">
-          <div>
+        <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Silence sounds, Windows toasts, and auto-opens during the quiet window">
+          <div class="space-y-0.5">
             <div class="text-xs font-medium">Enable Quiet Hours</div>
             <div class="text-[10px] opacity-65">Updates still save badges &amp; diffs silently</div>
           </div>
-          <input id="quietHoursToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          <input id="quietHoursToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
         </label>
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-2 gap-2.5">
           <label class="form-control">
-            <span class="label-text text-[10px] mb-0.5">Quiet Start</span>
+            <span class="label-text text-[10px]">Quiet Start</span>
             <input id="quietStartInput" type="time" value="22:00" class="input input-xs input-bordered w-full" title="Start of Quiet Hours window" />
           </label>
           <label class="form-control">
-            <span class="label-text text-[10px] mb-0.5">Quiet End</span>
+            <span class="label-text text-[10px]">Quiet End</span>
             <input id="quietEndInput" type="time" value="08:00" class="input input-xs input-bordered w-full" title="End of Quiet Hours window" />
           </label>
         </div>
       </div>
 
       <!-- Auto-Sweep Rules (Stale Chrome Tabs) -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">Auto-Sweep Stale Chrome Tabs</span>
           <button id="settingsSweepNowBtn" type="button" class="btn btn-warning btn-soft btn-xs h-5 min-h-0 px-2" title="Preview and stash/close stale Chrome tabs right now">🧹 Sweep</button>
         </div>
-        <label class="flex items-center justify-between cursor-pointer" title="Automatically stash &amp; close untouched Chrome tabs older than your threshold">
+        <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Automatically stash &amp; close untouched Chrome tabs older than your threshold">
           <span class="text-xs">Auto-Sweep in Background</span>
-          <input id="sweepEnabledToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          <input id="sweepEnabledToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
         </label>
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-2 gap-2.5">
           <label class="form-control">
-            <span class="label-text text-[10px] mb-0.5">Untouched For</span>
+            <span class="label-text text-[10px]">Untouched For</span>
             <select id="sweepHoursSelect" class="select select-xs select-bordered w-full" title="Inactivity duration before a tab is considered stale">
               <option value="2">2 hours</option>
               <option value="8">8 hours</option>
@@ -241,11 +241,11 @@
             </select>
           </label>
           <label class="form-control">
-            <span class="label-text text-[10px] mb-0.5">Stash Into</span>
+            <span class="label-text text-[10px]">Stash Into</span>
             <select id="sweepFolderSelect" class="select select-xs select-bordered w-full" title="Target Inbox folder for auto-swept tabs"></select>
           </label>
         </div>
-        <div class="flex items-center justify-between gap-2 text-[11px]">
+        <div class="flex items-center justify-between gap-3 text-[11px] py-0.5">
           <label class="flex items-center gap-1.5 cursor-pointer" title="Never auto-sweep pinned Chrome tabs">
             <input id="sweepSkipPinned" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
             <span>Skip Pinned</span>
@@ -256,21 +256,21 @@
           </label>
         </div>
         <label class="form-control w-full">
-          <span class="label-text text-[10px] mb-0.5">Never Auto-Sweep Domains (comma separated)</span>
+          <span class="label-text text-[10px]">Never Auto-Sweep Domains (comma separated)</span>
           <input id="sweepAllowlistInput" type="text" class="input input-xs input-bordered w-full font-mono" placeholder="mail.google.com, localhost" title="Domains exempt from Auto-Sweep" />
         </label>
       </div>
 
-      <label class="flex items-center justify-between cursor-pointer bg-base-200 rounded-box p-2.5 border border-base-300" title="When enabled, clicking the X button hides Chrome-Band to the Windows System Tray instead of quitting">
-        <div>
+      <label class="flex items-center justify-between gap-3 cursor-pointer bg-base-200 rounded-box p-3 border border-base-300" title="When enabled, clicking the X button hides Chrome-Band to the Windows System Tray instead of quitting">
+        <div class="space-y-0.5">
           <div class="text-xs font-medium">Hide to System Tray on Close</div>
           <div class="text-[11px] opacity-65">Keeps Chrome bridge running in background</div>
         </div>
-        <input id="hideOnCloseToggle" type="checkbox" class="toggle toggle-primary toggle-sm" title="Toggle Hide to System Tray on Close" />
+        <input id="hideOnCloseToggle" type="checkbox" class="toggle toggle-primary toggle-sm shrink-0" title="Toggle Hide to System Tray on Close" />
       </label>
 
       <!-- Local AI Summarizer (Phase 3.1 + 3.3 Pluggable SummarizerProvider) -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">✨ Local AI Summarizer</span>
           <div class="flex items-center gap-1">
@@ -279,54 +279,54 @@
           </div>
         </div>
 
-        <div class="space-y-1.5 text-[11px]">
-          <label class="flex items-start gap-2 p-2 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Primary online mode: uses Chrome Built-in Gemini Nano (0 MB in Chrome-Band), but requires Chrome connected and an extension click">
-            <input type="radio" name="aiProviderRadio" value="online" class="radio radio-xs radio-primary mt-0.5" checked />
-            <span class="min-w-0 flex-1 leading-snug">
+        <div class="space-y-2 text-[11px]">
+          <label class="flex items-start gap-2.5 p-2.5 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Primary online mode: uses Chrome Built-in Gemini Nano (0 MB in Chrome-Band), but requires Chrome connected and an extension click">
+            <input type="radio" name="aiProviderRadio" value="online" class="radio radio-xs radio-primary mt-0.5 shrink-0" checked />
+            <span class="min-w-0 flex-1 space-y-0.5 leading-snug">
               <span class="font-semibold block">Online — Chrome Built-in (Gemini Nano)</span>
-              <span class="text-[10px] opacity-70">Uses less RAM, but must be online/connected and click Extension to summarize.</span>
+              <span class="text-[10px] opacity-70 block">Uses less RAM, but must be online/connected and click Extension to summarize.</span>
             </span>
           </label>
 
-          <label class="flex items-start gap-2 p-2 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Offline packaged flan-t5-small ONNX: uses more RAM while active (auto-unloads after 2m idle), works offline with Chrome closed and zero extension clicks">
-            <input type="radio" name="aiProviderRadio" value="offline" class="radio radio-xs radio-primary mt-0.5" />
-            <span class="min-w-0 flex-1 leading-snug">
+          <label class="flex items-start gap-2.5 p-2.5 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Offline packaged flan-t5-small ONNX: uses more RAM while active (auto-unloads after 2m idle), works offline with Chrome closed and zero extension clicks">
+            <input type="radio" name="aiProviderRadio" value="offline" class="radio radio-xs radio-primary mt-0.5 shrink-0" />
+            <span class="min-w-0 flex-1 space-y-0.5 leading-snug">
               <span class="font-semibold block">Offline — Packaged flan-t5-small (ONNX)</span>
-              <span class="text-[10px] opacity-70">Uses more RAM (auto-unloads after 2m idle), works offline with Chrome closed &amp; no extension click.</span>
+              <span class="text-[10px] opacity-70 block">Uses more RAM (auto-unloads after 2m idle), works offline with Chrome closed &amp; no extension click.</span>
             </span>
           </label>
 
-          <label class="flex items-start gap-2 p-2 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Pure zero-AI mode: disables all AI summarization">
-            <input type="radio" name="aiProviderRadio" value="off" class="radio radio-xs radio-primary mt-0.5" />
-            <span class="min-w-0 flex-1 leading-snug">
+          <label class="flex items-start gap-2.5 p-2.5 rounded-lg bg-base-100 border border-base-300 cursor-pointer" title="Pure zero-AI mode: disables all AI summarization">
+            <input type="radio" name="aiProviderRadio" value="off" class="radio radio-xs radio-primary mt-0.5 shrink-0" />
+            <span class="min-w-0 flex-1 space-y-0.5 leading-snug">
               <span class="font-semibold block">Off — Pure Zero-AI Mode</span>
-              <span class="text-[10px] opacity-70">Disables summarization completely (0 MB RAM).</span>
+              <span class="text-[10px] opacity-70 block">Disables summarization completely (0 MB RAM).</span>
             </span>
           </label>
         </div>
 
-        <label id="aiAutoFallbackRow" class="flex items-center justify-between gap-2 cursor-pointer pt-0.5" title="Automatically use packaged offline flan-t5-small if Chrome is closed or Gemini Nano is unavailable">
+        <label id="aiAutoFallbackRow" class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Automatically use packaged offline flan-t5-small if Chrome is closed or Gemini Nano is unavailable">
           <span class="text-[11px]">Auto-fallback to Offline when Chrome is closed</span>
-          <input id="aiAutoFallbackToggle" type="checkbox" class="toggle toggle-primary toggle-xs" checked />
+          <input id="aiAutoFallbackToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" checked />
         </label>
 
-        <div class="flex items-center justify-between gap-2 text-[10px] pt-1 border-t border-base-300">
+        <div class="flex items-center justify-between gap-2 text-[10px] pt-2 border-t border-base-300">
           <span id="modalOfflineT5Status" class="opacity-75">Offline T5: Packaged · Unloaded (0 MB)</span>
           <button id="unloadOfflineT5Btn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" disabled title="Immediately free flan-t5-small from RAM (also unloads automatically after 2 min idle)">Unload RAM</button>
         </div>
 
         <div id="modalAiDetail" class="text-[10px] opacity-65">Packaged offline — zero downloads ever.</div>
 
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-2 gap-2.5">
           <label class="form-control">
-            <span class="label-text text-[10px] mb-0.5">Default Style</span>
+            <span class="label-text text-[10px]">Default Style</span>
             <select id="aiSummaryTypeSelect" class="select select-xs select-bordered w-full" title="Default summary style — TL;DR: concise paragraph overview of the main takeaway; Key Points: bulleted list of the main facts &amp; highlights">
               <option value="tldr" title="TL;DR (Too Long; Didn't Read): concise paragraph overview of the main takeaway">TL;DR Paragraph</option>
               <option value="key-points" title="Key Points: scannable bulleted list of the main facts &amp; highlights">Key Points</option>
             </select>
           </label>
           <label class="form-control">
-            <span class="label-text text-[10px] mb-0.5">Default Length</span>
+            <span class="label-text text-[10px]">Default Length</span>
             <select id="aiSummaryLengthSelect" class="select select-xs select-bordered w-full" title="Default length (1 to 10 sentences)">
               <option value="short">Short (1–3)</option>
               <option value="medium" selected>Medium (4–6)</option>
@@ -337,23 +337,23 @@
       </div>
 
       <!-- Offline Semantic Search & Auto-Categorization (Phase 3.2 — Packaged bge-small-en-v1.5) -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">🧠 Offline Semantic Search</span>
           <span id="modalSemanticBadge" class="badge badge-xs badge-ghost" title="Packaged bge-small-en-v1.5 ONNX runtime status (0 MB RAM when disabled)">Unloaded · 0 MB</span>
         </div>
-        <label class="flex items-center justify-between cursor-pointer" title="Load the packaged offline bge-small-en-v1.5 model into memory for Hybrid Ctrl+K search and 1-click folder/tag suggestions across Live tabs, Inbox, and Bookmarks (zero downloads; turning off immediately frees RAM)">
-          <div>
+        <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Load the packaged offline bge-small-en-v1.5 model into memory for Hybrid Ctrl+K search and 1-click folder/tag suggestions across Live tabs, Inbox, and Bookmarks (zero downloads; turning off immediately frees RAM)">
+          <div class="space-y-0.5">
             <div class="text-xs font-medium">Enable Semantic Search</div>
             <div class="text-[10px] opacity-65">Packaged offline · loads into RAM only when ON</div>
           </div>
-          <input id="semanticEnabledToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          <input id="semanticEnabledToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
         </label>
 
-        <div id="semanticStatsRow" class="space-y-1.5 pt-1 border-t border-base-300">
-          <div class="flex items-center justify-between gap-1 text-[10px]">
+        <div id="semanticStatsRow" class="space-y-2 pt-2 border-t border-base-300">
+          <div class="flex items-center justify-between gap-2 text-[10px]">
             <span id="semanticIndexSummary" class="opacity-75 truncate">0 indexed · 0 KB vectors</span>
-            <div class="flex items-center gap-0.5 shrink-0">
+            <div class="flex items-center gap-1 shrink-0">
               <button id="semanticReindexBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" title="Index or re-index all Inbox and Bookmark links locally in background Web Worker">↻ Index</button>
               <button id="semanticClearIndexBtn" type="button" class="btn btn-ghost btn-xs h-5 min-h-0 px-1 text-error/80 hover:text-error" title="Clear stored SQLite semantic embedding vectors (frees vector BLOB space)">Clear</button>
             </div>
@@ -361,71 +361,71 @@
           <progress id="semanticProgressBar" class="progress progress-primary w-full h-1.5" value="0" max="100"></progress>
         </div>
 
-        <div class="space-y-1.5 pt-1 border-t border-base-300">
-          <label class="flex items-center justify-between cursor-pointer" title="Automatically move newly stashed Unsorted links into matching folders when similarity meets or exceeds the threshold (with Undo toast)">
+        <div class="space-y-2.5 pt-2 border-t border-base-300">
+          <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Automatically move newly stashed Unsorted links into matching folders when similarity meets or exceeds the threshold (with Undo toast)">
             <span class="text-xs">Auto-File Unsorted Links</span>
-            <input id="semanticAutoFileToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+            <input id="semanticAutoFileToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
           </label>
           <label class="form-control w-full">
-            <div class="flex items-center justify-between text-[10px] mb-0.5">
+            <div class="flex items-center justify-between text-[10px]">
               <span class="opacity-70">Auto-File Confidence Threshold</span>
               <span id="semanticThresholdReadout" class="font-mono font-semibold">88%</span>
             </div>
             <input id="semanticThresholdRange" type="range" min="75" max="95" step="1" value="88" class="range range-xs range-primary" title="Minimum semantic similarity percentage required before auto-filing an Unsorted link (75% to 95%)" />
           </label>
         </div>
-        <div id="semanticErrorHint" class="hidden text-[10px] text-error bg-error/10 rounded px-2 py-1 break-words"></div>
+        <div id="semanticErrorHint" class="hidden text-[10px] text-error bg-error/10 rounded px-2.5 py-1.5 break-words"></div>
       </div>
 
       <!-- Privacy & Background Network Controls (R12) -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-3 border border-base-300">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">Privacy &amp; Network</span>
           <span class="badge badge-xs badge-ghost">Local-First</span>
         </div>
-        <label class="flex items-center justify-between gap-2 cursor-pointer" title="Disable all background network requests (favicon lookups, scheduled watches, and health checks) for strict offline operation">
-          <div>
+        <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Disable all background network requests (favicon lookups, scheduled watches, and health checks) for strict offline operation">
+          <div class="space-y-0.5">
             <div class="text-xs font-medium">Offline / No Background Network</div>
             <div class="text-[10px] opacity-65">Zero outbound requests while enabled</div>
           </div>
-          <input id="privacyOfflineToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          <input id="privacyOfflineToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
         </label>
-        <label class="flex items-center justify-between gap-2 cursor-pointer" title="Optional: allow Google favicon fallback for public domains (never used for private/local hostnames; off by default)">
-          <div>
+        <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Optional: allow Google favicon fallback for public domains (never used for private/local hostnames; off by default)">
+          <div class="space-y-0.5">
             <div class="text-xs font-medium">Google Favicon Fallback</div>
             <div class="text-[10px] opacity-65">Off by default; private hosts are never queried</div>
           </div>
-          <input id="privacyThirdPartyFaviconToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          <input id="privacyThirdPartyFaviconToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
         </label>
-        <label class="flex items-center justify-between gap-2 cursor-pointer" title="Optional: allow periodic background HEAD checks on saved links (off by default; manual Health button still works anytime)">
-          <div>
+        <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Optional: allow periodic background HEAD checks on saved links (off by default; manual Health button still works anytime)">
+          <div class="space-y-0.5">
             <div class="text-xs font-medium">Background Link-Health Checks</div>
             <div class="text-[10px] opacity-65">Off by default; use manual Health button anytime</div>
           </div>
-          <input id="privacyBgHealthToggle" type="checkbox" class="toggle toggle-primary toggle-xs" />
+          <input id="privacyBgHealthToggle" type="checkbox" class="toggle toggle-primary toggle-xs shrink-0" />
         </label>
       </div>
 
       <!-- Sync Safety & Profile Conflict Alerts (R02 / R04) -->
-      <div id="syncSafetyBox" class="hidden bg-warning/10 rounded-box p-3 space-y-2 border border-warning/40 text-xs">
-        <div id="profileConflictRow" class="hidden space-y-1.5">
+      <div id="syncSafetyBox" class="hidden bg-warning/10 rounded-box p-3.5 space-y-3 border border-warning/40 text-xs">
+        <div id="profileConflictRow" class="hidden space-y-2">
           <div class="font-semibold text-warning">Different Chrome Profile Detected</div>
-          <div id="profileConflictDetail" class="text-[11px] opacity-80"></div>
+          <div id="profileConflictDetail" class="text-[11px] opacity-80 leading-relaxed"></div>
           <button id="confirmProfileSwitchBtn" type="button" class="btn btn-warning btn-xs" title="Explicitly replace the paired Chrome profile identity">Confirm Profile Switch</button>
         </div>
-        <div id="bookmarkQuarantineRow" class="hidden space-y-1.5">
+        <div id="bookmarkQuarantineRow" class="hidden space-y-2">
           <div class="font-semibold text-warning">Large Bookmark Removal Quarantined</div>
-          <div id="bookmarkQuarantineDetail" class="text-[11px] opacity-80"></div>
+          <div id="bookmarkQuarantineDetail" class="text-[11px] opacity-80 leading-relaxed"></div>
           <button id="confirmLargeRemovalBtn" type="button" class="btn btn-warning btn-xs" title="Allow the incoming Chrome bookmark tree to prune missing mirrored bookmarks">Confirm &amp; Sync Tree</button>
         </div>
-        <div id="failedSyncOpsRow" class="hidden space-y-1.5">
+        <div id="failedSyncOpsRow" class="hidden space-y-2">
           <div class="flex items-center justify-between gap-2">
             <div class="font-semibold text-error">Bookmark Sync Queue &amp; Review</div>
             <div id="syncQueueBadges" class="flex items-center gap-1 flex-wrap"></div>
           </div>
-          <div id="failedSyncOpsDetail" class="text-[11px] opacity-80"></div>
-          <div id="syncQueueList" class="space-y-1 max-h-40 overflow-y-auto"></div>
-          <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
+          <div id="failedSyncOpsDetail" class="text-[11px] opacity-80 leading-relaxed"></div>
+          <div id="syncQueueList" class="space-y-1.5 max-h-40 overflow-y-auto band-scroll"></div>
+          <div class="flex items-center gap-2 flex-wrap pt-1">
             <button id="retryFailedSyncBtn" type="button" class="btn btn-outline btn-xs" title="Retry only failed bookmark operations (never promotes uncertain or review rows)">Retry Failed</button>
             <button id="refreshSyncQueueBtn" type="button" class="btn btn-ghost btn-xs" title="Reload the current bookmark sync queue from SQLite">↻ Refresh</button>
           </div>
@@ -433,19 +433,19 @@
       </div>
 
       <!-- SQLite Storage & Database Maintenance -->
-      <div class="bg-base-200 rounded-box p-3 space-y-2 border border-base-300">
+      <div class="bg-base-200 rounded-box p-3.5 space-y-2.5 border border-base-300">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold">Portable Storage &amp; DB Hygiene</span>
           <span id="modalDbSizeBadge" class="badge badge-xs badge-ghost font-mono">0 KB</span>
         </div>
         <div id="modalStorageSummary" class="text-[11px] opacity-75">Loading storage stats…</div>
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center justify-between gap-2 pt-0.5">
           <span class="text-[10px] opacity-65">Auto-capped: ≤5 snaps/link · ≤15 recovery</span>
           <button id="compactDbBtn" type="button" class="btn btn-outline btn-xs h-6 min-h-0 px-2" title="Prune non-latest snapshots older than 30 days and VACUUM SQLite to reclaim disk space">Compact DB</button>
         </div>
       </div>
 
-      <div class="text-[11px] opacity-65 break-all">
+      <div class="text-[11px] opacity-65 break-all leading-relaxed pt-0.5">
         <span class="font-semibold">Portable DB:</span>
         <span id="modalDbPath" class="selectable font-mono"></span>
       </div>
@@ -455,49 +455,49 @@
 
   <!-- Add / Edit Item Modal -->
   <dialog id="itemModal" class="modal">
-    <div class="modal-box max-w-sm p-4 space-y-3">
-      <div class="flex items-center justify-between">
+    <div class="modal-box max-w-sm p-4 space-y-3.5 max-h-[88vh] overflow-y-auto band-scroll border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
         <h3 id="itemModalTitle" class="font-bold text-base">Edit Link</h3>
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close modal">✕</button></form>
       </div>
-      <form id="itemForm" class="space-y-2.5">
+      <form id="itemForm" class="space-y-3">
         <input id="itemIdField" type="hidden" />
         <div id="itemSpaceRow" class="form-control">
-          <span class="label-text text-[11px] mb-1">Save To</span>
+          <span class="label-text text-[11px]">Save To</span>
           <select id="itemSpaceField" class="select select-xs select-bordered w-full" title="Choose whether to save in Tab Inbox or directly into Chrome Bookmarks">
             <option value="inbox">Tab Inbox</option>
             <option value="bookmark">Chrome Bookmarks</option>
           </select>
         </div>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Title</span>
+          <span class="label-text text-[11px]">Title</span>
           <input id="itemTitleField" type="text" class="input input-xs input-bordered w-full" title="Display title for this link" required />
         </label>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">URL</span>
+          <span class="label-text text-[11px]">URL</span>
           <input id="itemUrlField" type="url" class="input input-xs input-bordered w-full font-mono" title="Full web address (http:// or https://)" required />
         </label>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Folder</span>
+          <span class="label-text text-[11px]">Folder</span>
           <select id="itemFolderField" class="select select-xs select-bordered w-full" title="Select target folder"></select>
         </label>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Note ("Why I saved this")</span>
+          <span class="label-text text-[11px]">Note ("Why I saved this")</span>
           <textarea id="itemNoteField" rows="2" class="textarea textarea-xs textarea-bordered w-full" placeholder="Optional note…" title="Personal note explaining why you saved this link"></textarea>
         </label>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Captured Highlight</span>
+          <span class="label-text text-[11px]">Captured Highlight</span>
           <textarea id="itemHighlightField" rows="2" class="textarea textarea-xs textarea-bordered w-full italic" placeholder="Optional highlighted quote…" title="Highlighted excerpt captured from the page"></textarea>
         </label>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">✨ AI Summary (Local)</span>
+          <span class="label-text text-[11px]">✨ AI Summary (Local)</span>
           <textarea id="itemSummaryField" rows="2" class="textarea textarea-xs textarea-bordered w-full" placeholder="Optional local 1–10 sentence summary…" title="Local AI summary generated via Chrome Built-in Gemini Nano (editable)"></textarea>
         </label>
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Tags (comma separated)</span>
+          <span class="label-text text-[11px]">Tags (comma separated)</span>
           <input id="itemTagsField" type="text" class="input input-xs input-bordered w-full" placeholder="research, tools, docs" title="Comma-separated tags for filtering" />
         </label>
-        <div class="flex justify-end gap-2 pt-1">
+        <div class="flex justify-end gap-2 pt-2.5 border-t border-base-300">
           <button type="button" id="itemCancelBtn" class="btn btn-ghost btn-xs" title="Discard changes and close">Cancel</button>
           <button type="submit" class="btn btn-primary btn-xs" title="Save link (and sync to Chrome if in Bookmarks)">Save</button>
         </div>
@@ -508,18 +508,18 @@
 
   <!-- Move Inbox Link to Chrome Bookmarks Modal -->
   <dialog id="moveBookmarkModal" class="modal">
-    <div class="modal-box max-w-sm p-4 space-y-3">
-      <div class="flex items-center justify-between">
+    <div class="modal-box max-w-sm p-4 space-y-3.5 border border-base-300 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
         <h3 class="font-bold text-base">Move to Chrome Bookmarks</h3>
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close modal">✕</button></form>
       </div>
-      <p id="moveBookmarkItemTitle" class="text-xs opacity-80 line-clamp-2"></p>
+      <p id="moveBookmarkItemTitle" class="text-xs opacity-80 line-clamp-2 bg-base-200 px-2.5 py-2 rounded-box border border-base-300 leading-snug"></p>
       <input id="moveBookmarkItemId" type="hidden" />
       <label class="form-control w-full">
-        <span class="label-text text-[11px] mb-1">Target Chrome Bookmark Folder</span>
+        <span class="label-text text-[11px]">Target Chrome Bookmark Folder</span>
         <select id="moveBookmarkFolderSelect" class="select select-xs select-bordered w-full" title="Choose the Chrome Bookmark folder to move this link into"></select>
       </label>
-      <div class="flex justify-end gap-2 pt-1">
+      <div class="flex justify-end gap-2 pt-2.5 border-t border-base-300">
         <button type="button" id="moveCancelBtn" class="btn btn-ghost btn-xs" title="Cancel moving this link">Cancel</button>
         <button type="button" id="moveConfirmBtn" class="btn btn-primary btn-xs" title="Promote this link into Chrome Bookmarks and sync immediately">Move &amp; Sync to Chrome</button>
       </div>
@@ -529,7 +529,7 @@
 
   <!-- Styled Prompt Modal (replaces native Win32 prompt) -->
   <dialog id="promptModal" class="modal">
-    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-xs p-4 space-y-3.5 border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
         <h3 id="promptModalTitle" class="font-bold text-sm flex items-center gap-2">
           <img src="assets/bezel.png" alt="" class="w-4 h-4 shrink-0" />
@@ -537,12 +537,12 @@
         </h3>
         <button type="button" id="promptCloseX" class="btn btn-ghost btn-xs btn-circle" title="Cancel">✕</button>
       </div>
-      <form id="promptForm" class="space-y-3">
+      <form id="promptForm" class="space-y-3.5">
         <label class="form-control w-full">
-          <span id="promptLabel" class="label-text text-xs mb-1.5 opacity-80"></span>
+          <span id="promptLabel" class="label-text text-xs opacity-80"></span>
           <input id="promptInput" type="text" class="input input-sm input-bordered w-full" autocomplete="off" required />
         </label>
-        <div class="flex justify-end gap-2">
+        <div class="flex justify-end gap-2 pt-2 border-t border-base-300">
           <button type="button" id="promptCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
           <button type="submit" id="promptOkBtn" class="btn btn-primary btn-xs" title="Confirm">OK</button>
         </div>
@@ -553,7 +553,7 @@
 
   <!-- Styled Confirm Modal (replaces native Win32 confirm) -->
   <dialog id="confirmModal" class="modal">
-    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-xs p-4 space-y-3.5 border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
         <h3 class="font-bold text-sm flex items-center gap-2 min-w-0">
           <img src="assets/bezel.png" alt="" class="w-4 h-4 shrink-0" />
@@ -562,7 +562,7 @@
         <button type="button" id="confirmCloseX" class="btn btn-ghost btn-xs btn-circle" title="Cancel">✕</button>
       </div>
       <p id="confirmDetail" class="text-xs opacity-80 leading-relaxed"></p>
-      <div class="flex justify-end gap-2 pt-1">
+      <div class="flex justify-end gap-2 pt-2 border-t border-base-300">
         <button type="button" id="confirmCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
         <button type="button" id="confirmOkBtn" class="btn btn-error btn-xs" title="Confirm action">Confirm</button>
       </div>
@@ -572,7 +572,7 @@
 
   <!-- Styled URL Scanner Watch Config Modal -->
   <dialog id="watchModal" class="modal">
-    <div class="modal-box max-w-sm p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-sm p-4 space-y-3.5 max-h-[88vh] overflow-y-auto band-scroll border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
         <h3 class="font-bold text-sm flex items-center gap-2 min-w-0">
           <img src="assets/bezel.png" alt="" class="w-4 h-4 shrink-0" />
@@ -581,20 +581,20 @@
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close">✕</button></form>
       </div>
 
-      <form id="watchForm" class="space-y-2.5 text-xs">
+      <form id="watchForm" class="space-y-3 text-xs">
         <input id="watchItemId" type="hidden" />
         <input id="watchItemUrl" type="hidden" />
 
-        <div id="watchItemLabel" class="text-[11px] opacity-75 truncate bg-base-200 px-2 py-1 rounded"></div>
+        <div id="watchItemLabel" class="text-[11px] opacity-80 truncate bg-base-200 px-2.5 py-2 rounded-box border border-base-300"></div>
 
-        <label class="flex items-center justify-between cursor-pointer bg-base-200 rounded-box px-2.5 py-2 border border-base-300" title="Enable or pause scheduled update scanning for this URL">
+        <label class="flex items-center justify-between gap-3 cursor-pointer bg-base-200 rounded-box px-3 py-2.5 border border-base-300" title="Enable or pause scheduled update scanning for this URL">
           <span class="font-medium">Watch for Updates</span>
-          <input id="watchEnabled" type="checkbox" class="toggle toggle-primary toggle-sm" checked />
+          <input id="watchEnabled" type="checkbox" class="toggle toggle-primary toggle-sm shrink-0" checked />
         </label>
 
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-2 gap-2.5">
           <label class="form-control">
-            <span class="label-text text-[11px] mb-1">Check Cadence</span>
+            <span class="label-text text-[11px]">Check Cadence</span>
             <select id="watchInterval" class="select select-xs select-bordered w-full" title="How often to check this page for changes">
               <option value="15">Every 15 min</option>
               <option value="60" selected>Hourly</option>
@@ -604,7 +604,7 @@
             </select>
           </label>
           <label class="form-control">
-            <span class="label-text text-[11px] mb-1">Fetch Mode</span>
+            <span class="label-text text-[11px]">Fetch Mode</span>
             <select id="watchFetchMode" class="select select-xs select-bordered w-full" title="Auto discovers RSS/Atom or extracts readable text; CSS targets one element; Chrome Session uses your logged-in Chrome tab">
               <option value="auto">Auto (RSS → Text)</option>
               <option value="selector">CSS Element</option>
@@ -613,7 +613,7 @@
           </label>
         </div>
 
-        <div class="bg-base-200 rounded-box p-2.5 border border-base-300 space-y-1.5">
+        <div class="bg-base-200 rounded-box p-3 border border-base-300 space-y-2">
           <div class="flex items-center justify-between gap-2">
             <span class="text-[11px] font-semibold">Target Element (Optional)</span>
             <button type="button" id="pickElementBtn" class="btn btn-primary btn-xs h-5 min-h-0 px-2" title="Opens this page in Chrome with a point-and-click highlighter so you can pick the exact price, badge, or section to watch">
@@ -624,9 +624,9 @@
           <div id="watchSelectorPreview" class="text-[10px] opacity-70 truncate empty:hidden"></div>
         </div>
 
-        <div class="grid grid-cols-2 gap-2">
+        <div class="grid grid-cols-2 gap-2.5">
           <label class="form-control">
-            <span class="label-text text-[11px] mb-1">Alert Condition</span>
+            <span class="label-text text-[11px]">Alert Condition</span>
             <select id="watchCondType" class="select select-xs select-bordered w-full" title="Filter out noisy changes with a trigger rule">
               <option value="any">Any meaningful change</option>
               <option value="contains">Text contains…</option>
@@ -635,15 +635,15 @@
             </select>
           </label>
           <label class="form-control">
-            <span class="label-text text-[11px] mb-1">Condition Value</span>
+            <span class="label-text text-[11px]">Condition Value</span>
             <input id="watchCondValue" type="text" class="input input-xs input-bordered w-full" placeholder="e.g. In Stock or 900" title="Keyword, numeric threshold, or ignore regex pattern" />
           </label>
         </div>
 
-        <div class="bg-base-200 rounded-box p-2.5 border border-base-300 space-y-2">
+        <div class="bg-base-200 rounded-box p-3 border border-base-300 space-y-2.5">
           <div class="text-[11px] font-semibold">When Updated:</div>
           <div class="flex items-center justify-between gap-2">
-            <label class="flex items-center gap-1.5 cursor-pointer" title="Play a chime sound when this page updates">
+            <label class="flex items-center gap-2 cursor-pointer" title="Play a chime sound when this page updates">
               <input id="watchSoundOn" type="checkbox" class="checkbox checkbox-xs checkbox-primary" />
               <span>Play Sound</span>
             </label>
@@ -656,12 +656,12 @@
               <button type="button" id="testSoundBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Preview selected chime sound">▶</button>
             </div>
           </div>
-          <label class="flex items-center justify-between cursor-pointer" title="Show a native Windows toast notification when updated">
+          <label class="flex items-center justify-between gap-3 cursor-pointer py-0.5" title="Show a native Windows toast notification when updated">
             <span>Windows Toast Notification</span>
             <input id="watchToastOn" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
           </label>
           <div class="flex items-center justify-between gap-2">
-            <label class="flex items-center gap-1.5 cursor-pointer" title="Automatically open the updated page in Chrome (protected by cooldown)">
+            <label class="flex items-center gap-2 cursor-pointer" title="Automatically open the updated page in Chrome (protected by cooldown)">
               <input id="watchAutoOpen" type="checkbox" class="checkbox checkbox-xs checkbox-primary" />
               <span>Auto-Open in Chrome</span>
             </label>
@@ -673,7 +673,7 @@
           </div>
         </div>
 
-        <div class="flex items-center justify-between gap-2 pt-1">
+        <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300">
           <button type="button" id="removeWatchBtn" class="btn btn-ghost btn-xs text-error hidden" title="Stop watching and remove from Scanner">Remove</button>
           <div class="flex items-center gap-2 ml-auto">
             <button type="button" id="watchCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
@@ -687,9 +687,9 @@
 
   <!-- Styled Before/After Diff Modal -->
   <dialog id="diffModal" class="modal">
-    <div class="modal-box max-w-sm p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-sm p-4 space-y-3.5 border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
-        <div class="min-w-0">
+        <div class="min-w-0 space-y-0.5">
           <h3 id="diffModalTitle" class="font-bold text-sm truncate">Page Updated</h3>
           <div id="diffModalMeta" class="text-[11px] opacity-65 truncate"></div>
         </div>
@@ -699,12 +699,12 @@
         <span class="text-[11px] opacity-70">Before / After Diff</span>
         <button type="button" id="diffSummarizeBtn" class="btn btn-primary btn-soft btn-xs h-6 min-h-0 px-2" title="Distill these changed lines into a 1–3 sentence plain-English summary using Chrome Built-in Gemini Nano">✨ Summarize What Changed</button>
       </div>
-      <div id="diffAiSummaryBox" class="hidden rounded-box bg-primary/10 border border-primary/30 p-2.5 space-y-1 text-xs">
+      <div id="diffAiSummaryBox" class="hidden rounded-box bg-primary/10 border border-primary/30 p-3 space-y-1.5 text-xs">
         <div class="text-[10px] font-semibold text-primary">✨ Local Change Summary (Gemini Nano)</div>
         <div id="diffAiSummaryText" class="leading-relaxed whitespace-pre-line selectable"></div>
       </div>
-      <div id="diffModalBody" class="space-y-2 max-h-72 overflow-y-auto band-scroll text-xs"></div>
-      <div class="flex items-center justify-between gap-2 pt-1">
+      <div id="diffModalBody" class="space-y-2.5 max-h-72 overflow-y-auto band-scroll text-xs"></div>
+      <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300">
         <button type="button" id="diffMarkSeenBtn" class="btn btn-outline btn-xs" title="Clear the unread update badge">✓ Mark Seen</button>
         <div class="flex items-center gap-1.5">
           <button type="button" id="diffConfigBtn" class="btn btn-ghost btn-xs" title="Edit watch settings for this URL">⚙ Watch</button>
@@ -717,7 +717,7 @@
 
   <!-- Styled 1-Click Snooze / Resurface Later Modal -->
   <dialog id="snoozeModal" class="modal">
-    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-xs p-4 space-y-3.5 border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
         <h3 class="font-bold text-sm flex items-center gap-1.5">
           <span>⏰</span>
@@ -726,34 +726,34 @@
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close">✕</button></form>
       </div>
       <input id="snoozeItemId" type="hidden" />
-      <div id="snoozeItemTitle" class="text-[11px] opacity-75 truncate bg-base-200 px-2 py-1 rounded"></div>
+      <div id="snoozeItemTitle" class="text-[11px] opacity-80 truncate bg-base-200 px-2.5 py-2 rounded-box border border-base-300"></div>
 
-      <div class="space-y-1.5 text-xs">
-        <button type="button" data-snooze-preset="tonight" class="btn btn-outline btn-xs w-full justify-between" title="Resurface tonight at 7:00 PM (or in 2 hours if past 6:30 PM)">
+      <div class="space-y-2 text-xs">
+        <button type="button" data-snooze-preset="tonight" class="btn btn-outline btn-xs h-8 w-full justify-between" title="Resurface tonight at 7:00 PM (or in 2 hours if past 6:30 PM)">
           <span>🌙 Tonight</span><span class="opacity-65 font-normal">7:00 PM</span>
         </button>
-        <button type="button" data-snooze-preset="tomorrow" class="btn btn-outline btn-xs w-full justify-between" title="Resurface tomorrow morning at 9:00 AM">
+        <button type="button" data-snooze-preset="tomorrow" class="btn btn-outline btn-xs h-8 w-full justify-between" title="Resurface tomorrow morning at 9:00 AM">
           <span>☀ Tomorrow Morning</span><span class="opacity-65 font-normal">9:00 AM</span>
         </button>
-        <button type="button" data-snooze-preset="nextweek" class="btn btn-outline btn-xs w-full justify-between" title="Resurface next Monday at 9:00 AM">
+        <button type="button" data-snooze-preset="nextweek" class="btn btn-outline btn-xs h-8 w-full justify-between" title="Resurface next Monday at 9:00 AM">
           <span>📅 Next Week</span><span class="opacity-65 font-normal">Mon 9:00 AM</span>
         </button>
       </div>
 
-      <div class="flex items-end gap-1.5 pt-1 border-t border-base-200">
+      <div class="flex items-end gap-2 pt-2.5 border-t border-base-300">
         <label class="form-control flex-1">
-          <span class="label-text text-[10px] mb-0.5">Custom Date &amp; Time</span>
+          <span class="label-text text-[10px]">Custom Date &amp; Time</span>
           <input id="snoozeCustomInput" type="datetime-local" class="input input-xs input-bordered w-full" title="Pick any custom reminder date and time" />
         </label>
         <button type="button" id="snoozeCustomApplyBtn" class="btn btn-primary btn-xs" title="Set custom snooze reminder">Set</button>
       </div>
 
-      <label class="flex items-center justify-between cursor-pointer text-xs">
+      <label class="flex items-center justify-between gap-3 cursor-pointer text-xs py-0.5">
         <span>Auto-open in Chrome when due</span>
         <input id="snoozeAutoOpenToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" title="Automatically open this link in Chrome when the snooze timer fires" />
       </label>
 
-      <div class="flex items-center justify-between pt-1">
+      <div class="flex items-center justify-between pt-2.5 border-t border-base-300">
         <button type="button" id="clearSnoozeBtn" class="btn btn-ghost btn-xs text-error hidden" title="Cancel the active snooze timer">Clear Snooze</button>
         <button type="button" id="snoozeCancelBtn" class="btn btn-ghost btn-xs ml-auto" title="Close">Cancel</button>
       </div>
@@ -763,16 +763,16 @@
 
   <!-- Styled Offline Cached Reader & Snapshot Diff Modal -->
   <dialog id="readerModal" class="modal">
-    <div class="modal-box max-w-md w-11/12 p-4 space-y-2.5 border border-base-300 shadow-xl flex flex-col max-h-[86vh]">
+    <div class="modal-box max-w-md w-11/12 p-4 space-y-3 border border-base-300 shadow-xl flex flex-col max-h-[86vh]">
       <div class="flex items-center justify-between gap-2 shrink-0">
-        <div class="min-w-0">
+        <div class="min-w-0 space-y-0.5">
           <h3 id="readerModalTitle" class="font-bold text-sm truncate">Offline Reader</h3>
           <div id="readerModalMeta" class="text-[11px] opacity-65 truncate"></div>
         </div>
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close Reader">✕</button></form>
       </div>
 
-      <div class="flex items-center justify-between gap-1.5 pb-1.5 border-b border-base-300 shrink-0">
+      <div class="flex items-center justify-between gap-2 pb-2 border-b border-base-300 shrink-0">
         <div class="join">
           <button type="button" id="readerTabReadBtn" class="btn btn-xs btn-primary join-item" title="Read cached offline text snapshot">📖 Reader</button>
           <button type="button" id="readerTabDiffBtn" class="btn btn-xs btn-ghost join-item" title="Compare saved snapshots over time">± Diff History</button>
@@ -784,9 +784,9 @@
         </div>
       </div>
 
-      <div id="readerModalBody" class="flex-1 overflow-y-auto band-scroll space-y-2.5 min-h-[160px] pr-1"></div>
+      <div id="readerModalBody" class="flex-1 overflow-y-auto band-scroll space-y-3 min-h-[160px] pr-1"></div>
 
-      <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-base-300 shrink-0">
+      <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300 shrink-0">
         <button type="button" id="readerCopyBtn" class="btn btn-ghost btn-xs" title="Copy clean readable text to clipboard">📋 Copy</button>
         <div class="flex items-center gap-1.5">
           <button type="button" id="readerLivePreviewBtn" class="btn btn-outline btn-primary btn-xs" title="Open live webpage in a lightweight TinyJS child WebView2 window (bypasses iframe blocks &amp; frees RAM on close)">🌐 Live Preview</button>
@@ -797,34 +797,34 @@
     <form method="dialog" class="modal-backdrop"><button>close</button></form>
   </dialog>
 
-  <!-- Styled Browse Inbox Folder Picker Modal (for Live Tab right-click "Add to Inbox Folder…") -->
+  <!-- Styled Browse Inbox Folder Picker Modal (used for both Live "Add to Inbox Folder…" and Inbox "Move to…") -->
   <dialog id="pickInboxFolderModal" class="modal">
-    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-xs p-4 space-y-3.5 border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
         <h3 class="font-bold text-sm flex items-center gap-1.5">
-          <span>📥</span>
-          <span>Add to Inbox Folder</span>
+          <span id="pickInboxModalIcon">📥</span>
+          <span id="pickInboxModalTitle">Add to Inbox Folder</span>
         </h3>
         <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Cancel">✕</button></form>
       </div>
       <input id="pickInboxTabId" type="hidden" />
-      <div id="pickInboxTabLabel" class="text-[11px] opacity-75 truncate bg-base-200 px-2 py-1 rounded"></div>
+      <div id="pickInboxTabLabel" class="text-[11px] opacity-80 line-clamp-2 bg-base-200 px-2.5 py-2 rounded-box border border-base-300 leading-snug"></div>
 
       <div class="flex items-center justify-between gap-2 text-[11px]">
-        <span class="font-semibold opacity-75">Browse Folders</span>
-        <button type="button" id="pickInboxNewFolderBtn" class="btn btn-ghost btn-xs h-5 min-h-0 px-1.5" title="Create a new Inbox folder inside the selected folder">+ New Folder</button>
+        <span class="font-semibold opacity-75">Choose Inbox Folder</span>
+        <button type="button" id="pickInboxNewFolderBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-2" title="Create a new Inbox folder inside the selected folder">+ New Folder</button>
       </div>
 
-      <div id="pickInboxFolderTree" class="max-h-52 overflow-y-auto band-scroll rounded-box border border-base-300 bg-base-200/60 p-1.5 space-y-0.5 text-xs"></div>
+      <div id="pickInboxFolderTree" class="max-h-56 overflow-y-auto band-scroll rounded-box border border-base-300 bg-base-200/60 p-2 space-y-1 text-xs"></div>
 
-      <label class="flex items-center justify-between cursor-pointer text-xs">
+      <label id="pickInboxCloseTabRow" class="flex items-center justify-between gap-3 cursor-pointer text-xs py-0.5">
         <span>Close tab in Chrome after stashing</span>
         <input id="pickInboxCloseTabToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked title="Close the tab in Chrome to free RAM once saved to the chosen folder" />
       </label>
 
-      <div class="flex justify-end gap-2 pt-1">
+      <div class="flex justify-end gap-2 pt-2.5 border-t border-base-300">
         <button type="button" id="pickInboxCancelBtn" class="btn btn-ghost btn-xs" title="Cancel">Cancel</button>
-        <button type="button" id="pickInboxConfirmBtn" class="btn btn-primary btn-xs" title="Stash this tab into the selected Inbox folder">Add to Folder</button>
+        <button type="button" id="pickInboxConfirmBtn" class="btn btn-primary btn-xs" title="Stash or move into the selected Inbox folder">Add to Folder</button>
       </div>
     </div>
     <form method="dialog" class="modal-backdrop"><button>close</button></form>
@@ -832,7 +832,7 @@
 
   <!-- Styled Subfolder-Aware Smart Sort Confirmation Modal -->
   <dialog id="smartSortModal" class="modal">
-    <div class="modal-box max-w-xs p-4 space-y-3 border border-base-300 shadow-xl">
+    <div class="modal-box max-w-xs p-4 space-y-3.5 border border-base-300 shadow-xl">
       <div class="flex items-center justify-between gap-2">
         <h3 class="font-bold text-sm flex items-center gap-1.5 min-w-0">
           <span>🧠</span>
@@ -842,7 +842,7 @@
       </div>
 
       <!-- Link Preview Card -->
-      <div class="rounded-box bg-base-200 border border-base-300 px-2.5 py-2 space-y-0.5 text-xs">
+      <div class="rounded-box bg-base-200 border border-base-300 px-3 py-2.5 space-y-1 text-xs">
         <div class="flex items-center justify-between gap-2">
           <span id="smartSortSourceBadge" class="text-[11px] font-semibold text-primary">📥 From Unsorted</span>
           <span id="smartSortItemDomain" class="text-[10px] font-mono opacity-65 truncate max-w-[130px]"></span>
@@ -851,26 +851,26 @@
       </div>
 
       <!-- Loading State -->
-      <div id="smartSortLoading" class="hidden py-4 flex items-center justify-center gap-2 text-xs opacity-75">
+      <div id="smartSortLoading" class="hidden py-5 flex items-center justify-center gap-2 text-xs opacity-75">
         <span class="loading loading-spinner loading-xs text-primary"></span>
         <span>Analyzing folders &amp; subfolders…</span>
       </div>
 
       <!-- Mode A: Recommended Folder / Subfolder Picker -->
-      <div id="smartSortViewMatch" class="hidden space-y-2.5 text-xs">
+      <div id="smartSortViewMatch" class="hidden space-y-3 text-xs">
         <div class="flex items-center justify-between gap-2">
           <span class="text-[11px] font-semibold opacity-75">Recommended Inbox Folder</span>
           <span id="smartSortEngineBadge" class="badge badge-xs badge-ghost font-mono text-[10px]" title="Matching engine used for this recommendation">bge-small</span>
         </div>
 
-        <div id="smartSortMatchList" class="space-y-1.5 max-h-48 overflow-y-auto band-scroll"></div>
+        <div id="smartSortMatchList" class="space-y-2 max-h-48 overflow-y-auto band-scroll"></div>
 
-        <label id="smartSortCloseTabRow" class="hidden flex items-center justify-between gap-2 pt-0.5 cursor-pointer" title="Close the live tab in Google Chrome after moving it into Inbox">
+        <label id="smartSortCloseTabRow" class="hidden flex items-center justify-between gap-3 py-0.5 cursor-pointer" title="Close the live tab in Google Chrome after moving it into Inbox">
           <span>Close tab in Chrome after moving</span>
           <input id="smartSortCloseTabToggle" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
         </label>
 
-        <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-base-300">
+        <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300">
           <button type="button" id="smartSortCancelMatchBtn" class="btn btn-ghost btn-xs" title="Cancel without moving this link">Cancel</button>
           <div class="flex items-center gap-1.5">
             <button type="button" id="smartSortSwitchNewBtn" class="btn btn-outline btn-xs" title="Create a new top-level Inbox folder or subfolder instead">+ New Folder</button>
@@ -880,27 +880,27 @@
       </div>
 
       <!-- Mode B: Create New Folder / Subfolder View -->
-      <form id="smartSortViewNew" class="hidden space-y-2.5 text-xs">
-        <div id="smartSortNewNotice" class="rounded-box bg-base-200 border border-base-300 px-2.5 py-2 text-[11px] opacity-80 leading-relaxed">
+      <form id="smartSortViewNew" class="hidden space-y-3 text-xs">
+        <div id="smartSortNewNotice" class="rounded-box bg-base-200 border border-base-300 px-3 py-2.5 text-[11px] opacity-80 leading-relaxed">
           Create a new Inbox folder (or subfolder) and move this link into it:
         </div>
 
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Suggested Short Folder Name</span>
+          <span class="label-text text-[11px]">Suggested Short Folder Name</span>
           <input id="smartSortNewNameInput" type="text" class="input input-xs input-bordered w-full" placeholder="e.g. Power Electronics" autocomplete="off" title="Short name for the new Inbox folder or subfolder" required />
         </label>
 
         <label class="form-control w-full">
-          <span class="label-text text-[11px] mb-1">Create Inside (Optional Subfolder Parent)</span>
+          <span class="label-text text-[11px]">Create Inside (Optional Subfolder Parent)</span>
           <select id="smartSortNewParentSelect" class="select select-xs select-bordered w-full" title="Leave as Top-Level Inbox Folder, or choose an existing folder to create a nested subfolder"></select>
         </label>
 
-        <label id="smartSortCloseTabRowNew" class="hidden flex items-center justify-between gap-2 pt-0.5 cursor-pointer" title="Close the live tab in Google Chrome after creating the folder and moving">
+        <label id="smartSortCloseTabRowNew" class="hidden flex items-center justify-between gap-3 py-0.5 cursor-pointer" title="Close the live tab in Google Chrome after creating the folder and moving">
           <span>Close tab in Chrome after moving</span>
           <input id="smartSortCloseTabToggleNew" type="checkbox" class="checkbox checkbox-xs checkbox-primary" checked />
         </label>
 
-        <div class="flex items-center justify-between gap-1.5 pt-2 border-t border-base-300">
+        <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300">
           <button type="button" id="smartSortBackBtn" class="btn btn-ghost btn-xs" title="Go back to the recommended folders list">← Back</button>
           <div class="flex items-center gap-1.5 ml-auto">
             <button type="button" id="smartSortCancelNewBtn" class="btn btn-ghost btn-xs" title="Cancel without creating a folder or moving">Cancel</button>

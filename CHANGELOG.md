@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-16
+
+### Added
+- **Inbox Right-Click `Move to…` Folder Picker**:
+  - Added `📁 Move to…` directly above `🧠 Smart Sort to Folder…` in the Inbox link context menu so links (in Unsorted or any folder) can be moved cleanly via the hierarchical Inbox folder/subfolder tree modal — with `+ New Folder`, `current` folder badge, double-click to move, and an Undo toast.
+- **Automatic SQLite WAL Checkpointing & Inbox CRUD Regression Test**:
+  - Added `checkpointWal(mode)` (`PRAGMA wal_autocheckpoint = 100`, automatic `PASSIVE` checkpoint after every committed write, and `TRUNCATE` on `db.close()` / main window close) so edits, moves, and deletes flush immediately into `chrome-band.sqlite`.
+  - Expanded `pnpm test` to **36 passing tests** with a dedicated on-disk Inbox folder/item CRUD, cascade-delete, and raw-`.sqlite` WAL durability test.
+
+### Improved
+- **Vertical Spacing & Readability Across All Popups**:
+  - Restored `.form-control` (`flex-col`) and `.label-text` (`block`) vertical rhythm for daisyUI v5 across both the desktop app and Chrome extension CSS bundles.
+  - Widened the right-click context menu (`w-52`, scrollable up to `85vh`) with comfortable row padding and section dividers, and added consistent clearance + scroll caps (`max-h-[88vh]`) across all modals.
+- **WebView2 Shutdown & Crash Recovery**:
+  - Exported `onQuit(app)` for idempotent teardown on every exit path (closes child Reader/Live Preview WebView2 windows, unregisters Windows AppBar docking, stops scanner/bridge, and truncates SQLite WAL).
+  - Exported `onNavigate(info, app)` to automatically recover from TinyJS-forwarded WebView2 `ProcessFailed` (`crash`) events after Evergreen runtime updates (rate-limited to 2 recoveries/min per window), plus 1-retry handling for transient `RPC_E_DISCONNECTED` window operations.
+
 ## [0.8.1] - 2026-12-16
 
 ### Added

@@ -1838,8 +1838,11 @@ $('readerOpenChromeBtn')?.addEventListener('click', async () => {
   await tiny.api.call('openUrlInChrome', { url: activeReaderData.item.url });
 });
 
-// ── Snooze Modal Handlers ────────────────────────────────────────────────────
+// ── Inbox Folder Picker Modal (Live "Add to Inbox Folder…" & Inbox "Move to…") ─
 
+let pickInboxMode = 'stash-tab'; // 'stash-tab' | 'move-item'
+let pickInboxItemId = '';
+let pickInboxCurrentFolderId = '__unsorted__';
 let pickInboxSelectedFolderId = '__unsorted__';
 const pickInboxExpanded = new Set(['__unsorted__']);
 
@@ -1870,6 +1873,7 @@ function renderInboxFolderPickerTree() {
     const hasKids = node.subfolders && node.subfolders.length > 0;
     const isExp = pickInboxExpanded.has(node.id);
     const isSel = pickInboxSelectedFolderId === node.id;
+    const isCurrent = pickInboxMode === 'move-item' && pickInboxCurrentFolderId === node.id;
     const pad = depth * 14 + 6;
     const icon = isUnsorted ? '📥' : (isExp ? '📂' : '📁');
     const chev = hasKids
@@ -1877,20 +1881,27 @@ function renderInboxFolderPickerTree() {
       : `<span class="w-4 h-4 shrink-0 inline-block"></span>`;
 
     const kidsHtml = hasKids && isExp
-      ? node.subfolders.map((sf) => renderBranch(sf, depth + 1, false)).join('')
+      ? `<div class="space-y-1 mt-1">${node.subfolders.map((sf) => renderBranch(sf, depth + 1, false)).join('')}</div>`
       : '';
+
+    const badge = isCurrent
+      ? '<span class="badge badge-xs badge-ghost text-[10px]">current</span>'
+      : isUnsorted
+        ? '<span class="text-[10px] opacity-55">default</span>'
+        : '';
 
     return `
       <div>
         <div
           data-pick-select="${esc(node.id)}"
           style="padding-left:${pad}px"
-          class="flex items-center gap-1 pr-2 py-1 rounded-md cursor-pointer border ${isSel ? 'bg-primary/20 border-primary/40 font-semibold' : 'border-transparent hover:bg-base-100'}"
+          class="flex items-center gap-1.5 pr-2 py-1.5 rounded-md cursor-pointer border transition-colors ${isSel ? 'bg-primary/20 border-primary/40 font-semibold' : 'border-transparent hover:bg-base-100'}"
+          title="Click to select · Double-click to confirm"
         >
           ${chev}
           <span class="shrink-0">${icon}</span>
           <span class="truncate flex-1">${esc(node.name)}</span>
-          ${isUnsorted ? '<span class="text-[10px] opacity-55">default</span>' : ''}
+          ${badge}
         </div>
         ${kidsHtml}
       </div>`;
@@ -1901,15 +1912,88 @@ function renderInboxFolderPickerTree() {
   container.innerHTML = unsortedHtml + restHtml;
 }
 
-function openPickInboxFolderModal({ tabId, title }) {
-  $('pickInboxTabId').value = String(tabId);
-  $('pickInboxTabLabel').textContent = title || 'Selected Chrome Tab';
+function openPickInboxFolderModal({ tabId = null, itemId = null, title = '', currentFolderId = null }) {
+  const isMove = Boolean(itemId);
+  pickInboxMode = isMove ? 'move-item' : 'stash-tab';
+  pickInboxItemId = isMove ? String(itemId) : '';
+  pickInboxCurrentFolderId = currentFolderId || '__unsorted__';
+
+  $('pickInboxTabId').value = tabId != null ? String(tabId) : '';
+  $('pickInboxTabLabel').textContent = title || (isMove ? 'Selected Inbox Link' : 'Selected Chrome Tab');
   $('pickInboxCloseTabToggle').checked = true;
-  pickInboxSelectedFolderId = state.inboxFolderId || '__unsorted__';
+
+  if ($('pickInboxModalIcon')) $('pickInboxModalIcon').textContent = isMove ? '📁' : '📥';
+  if ($('pickInboxModalTitle')) $('pickInboxModalTitle').textContent = isMove ? 'Move to Inbox Folder' : 'Add to Inbox Folder';
+  $('pickInboxCloseTabRow')?.classList.toggle('hidden', isMove);
+  const confirmBtn = $('pickInboxConfirmBtn');
+  if (confirmBtn) {
+    confirmBtn.textContent = isMove ? 'Move Here' : 'Add to Folder';
+    confirmBtn.title = isMove
+      ? 'Move this link into the selected Inbox folder'
+      : 'Stash this tab into the selected Inbox folder';
+  }
+
+  pickInboxSelectedFolderId = isMove ? pickInboxCurrentFolderId : (state.inboxFolderId || '__unsorted__');
   pickInboxExpanded.clear();
   for (const id of state.expandedInboxFolders) pickInboxExpanded.add(id);
+  if (isMove && currentFolderId && currentFolderId !== '__unsorted__') {
+    const byId = new Map((state.inboxFolders || []).map((f) => [f.id, f]));
+    let cur = currentFolderId;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      pickInboxExpanded.add(cur);
+      cur = byId.get(cur)?.parent_id || null;
+    }
+  }
   renderInboxFolderPickerTree();
   $('pickInboxFolderModal').showModal();
+}
+
+async function confirmPickInboxFolder() {
+  const folderId = pickInboxSelectedFolderId === '__unsorted__' ? null : pickInboxSelectedFolderId;
+  try {
+    if (pickInboxMode === 'move-item') {
+      const id = pickInboxItemId;
+      if (!id) return;
+      const item = state.inboxItems.find((i) => i.id === id);
+      const prevFolderId = item?.folder_id || null;
+      $('pickInboxFolderModal').close();
+      if (prevFolderId === folderId) {
+        showToast('Link is already in that folder');
+        return;
+      }
+      await tiny.api.call('updateItem', { id, patch: { folderId } });
+      if (folderId) {
+        expandInboxFolderWithAncestors(folderId);
+      } else {
+        state.expandedInboxFolders.add('__unsorted__');
+        state.inboxFolderId = '__unsorted__';
+        persistExpandedFolders('inbox');
+      }
+      const fName = folderId ? buildFolderBreadcrumb(folderId, state.inboxFolders).path : 'Unsorted';
+      await refreshBootstrap();
+      showToast(folderId ? `Moved to 📁 ${fName}` : 'Moved to Unsorted', 'success', {
+        onUndo: async () => {
+          await tiny.api.call('updateItem', { id, patch: { folderId: prevFolderId } });
+          await refreshBootstrap();
+          showToast(prevFolderId ? 'Moved back to previous folder' : 'Moved back to Unsorted');
+        },
+      });
+      return;
+    }
+
+    const tabId = Number($('pickInboxTabId').value);
+    const closeAfter = $('pickInboxCloseTabToggle').checked;
+    await tiny.api.call('stashLiveTab', { tabId, closeAfter, folderId });
+    $('pickInboxFolderModal').close();
+    if (folderId) expandInboxFolderWithAncestors(folderId);
+    const fName = folderId ? buildFolderBreadcrumb(folderId, state.inboxFolders).path : 'Unsorted';
+    showToast(`Added to Inbox → ${fName}`);
+    await refreshBootstrap();
+  } catch (err) {
+    showToast(String(err?.message || err), 'error');
+  }
 }
 
 $('pickInboxCancelBtn')?.addEventListener('click', () => $('pickInboxFolderModal').close());
@@ -1928,6 +2012,14 @@ $('pickInboxFolderTree')?.addEventListener('click', (ev) => {
     pickInboxSelectedFolderId = sel.dataset.pickSelect;
     renderInboxFolderPickerTree();
   }
+});
+
+$('pickInboxFolderTree')?.addEventListener('dblclick', (ev) => {
+  if (ev.target.closest('[data-pick-toggle]')) return;
+  const sel = ev.target.closest('[data-pick-select]');
+  if (!sel) return;
+  pickInboxSelectedFolderId = sel.dataset.pickSelect;
+  confirmPickInboxFolder();
 });
 
 $('pickInboxNewFolderBtn')?.addEventListener('click', async () => {
@@ -1950,21 +2042,7 @@ $('pickInboxNewFolderBtn')?.addEventListener('click', async () => {
   showToast('Inbox folder created');
 });
 
-$('pickInboxConfirmBtn')?.addEventListener('click', async () => {
-  const tabId = Number($('pickInboxTabId').value);
-  const closeAfter = $('pickInboxCloseTabToggle').checked;
-  const folderId = pickInboxSelectedFolderId === '__unsorted__' ? null : pickInboxSelectedFolderId;
-  try {
-    await tiny.api.call('stashLiveTab', { tabId, closeAfter, folderId });
-    $('pickInboxFolderModal').close();
-    if (folderId) expandInboxFolderWithAncestors(folderId);
-    const fName = folderId ? buildFolderBreadcrumb(folderId, state.inboxFolders).path : 'Unsorted';
-    showToast(`Added to Inbox → ${fName}`);
-    await refreshBootstrap();
-  } catch (err) {
-    showToast(String(err?.message || err), 'error');
-  }
-});
+$('pickInboxConfirmBtn')?.addEventListener('click', confirmPickInboxFolder);
 
 // ── Subfolder-Aware Smart Sort Confirmation Modal ────────────────────────────
 const smartSortState = {
@@ -2016,7 +2094,7 @@ function renderSmartSortMatches() {
         <button
           type="button"
           data-smart-pick-id="${esc(m.folderId)}"
-          class="w-full text-left p-2 rounded-box border transition-colors cursor-pointer space-y-0.5 ${
+          class="w-full text-left p-2.5 rounded-box border transition-colors cursor-pointer space-y-1 ${
             selected
               ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
               : 'border-base-300 bg-base-200/70 hover:border-primary/50 hover:bg-base-200'
@@ -2538,6 +2616,18 @@ async function handleActionClick(ev) {
           title: el.dataset.tabTitle || 'Chrome Tab',
         });
         break;
+
+      case 'open-move-inbox-folder': {
+        const item = state.inboxItems.find((i) => i.id === el.dataset.id);
+        if (item) {
+          openPickInboxFolderModal({
+            itemId: item.id,
+            title: item.title,
+            currentFolderId: item.folder_id || '__unsorted__',
+          });
+        }
+        break;
+      }
 
       case 'apply-live-suggestion': {
         const tabId = Number(el.dataset.tabId);
@@ -3109,7 +3199,7 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
       `<li><button data-action="smart-sort-to-inbox" data-tab-id="${tabId}" title="Automatically sort into a semantically related Inbox folder, or create a new folder with a short suggested name">🧠 Smart Sort to Inbox…</button></li>`,
       `<li><button data-action="open-pick-inbox-folder" data-tab-id="${tabId}" data-tab-title="${esc(tabTitle)}" title="Browse Inbox folders and stash this tab into a chosen folder">📥 Add to Inbox Folder…</button></li>`,
       `<li><button data-action="stash-live-tab" data-tab-id="${tabId}" title="Quick-stash into Unsorted and close tab">Quick Stash to Unsorted</button></li>`,
-      `<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`,
+      `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
       `<li><button data-action="focus-live-tab" data-tab-id="${tabId}" data-window-id="${windowId}" title="Bring this tab to the front in Chrome">Switch to Tab</button></li>`,
       !isDiscarded && !isActive
         ? `<li><button data-action="discard-live-tab" data-tab-id="${tabId}" title="Freeze tab in place to free RAM">Zzz Freeze Tab</button></li>`
@@ -3131,7 +3221,7 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
         `<li><button data-action="new-folder" data-space="inbox" data-parent-id="${esc(isUnsorted ? '' : fid)}" title="${isUnsorted ? 'Create a new top-level Inbox folder' : 'Create a new subfolder inside this folder'}">${isUnsorted ? 'New Folder…' : 'New Subfolder…'}</button></li>`,
       ];
       if (!isUnsorted) {
-        rows.push(`<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`);
+        rows.push(`<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`);
         rows.push(`<li><button data-action="rename-folder" data-folder-id="${esc(fid)}" title="Rename this Inbox folder">Rename Folder…</button></li>`);
         rows.push(`<li><button data-action="delete-folder" data-folder-id="${esc(fid)}" class="text-error" title="Delete folder (links inside move safely to Unsorted)">Delete Folder…</button></li>`);
       }
@@ -3147,6 +3237,7 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
       const isWatched = state.scannerEntries.some((s) => s.id === item.id && s.enabled);
       const isSnoozed = !!item.snooze_until || item.watch_status === 'snoozed';
       const rows = [
+        `<li><button data-action="open-move-inbox-folder" data-id="${esc(item.id)}" title="Choose an Inbox folder or subfolder to move this link into">📁 Move to…</button></li>`,
         !item.folder_id
           ? `<li><button data-action="smart-sort-to-inbox" data-id="${esc(item.id)}" title="Sort into a semantically related Inbox folder, or create a new folder with a short suggested name">🧠 Smart Sort to Folder…</button></li>`
           : '',
@@ -3154,13 +3245,13 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
         `<li><button data-action="open-live-preview" data-url="${esc(item.url)}" data-title="${esc(item.title)}" title="Open in a lightweight child WebView2 preview window (bypasses iframe blocks &amp; frees RAM on close)">🌐 Live Preview</button></li>`,
         `<li><button data-action="open-reader" data-id="${esc(item.id)}" title="Open cached offline Reader &amp; Snapshot Diff History">📖 Offline Reader / Diff…</button></li>`,
         `<li><button data-action="summarize-item" data-id="${esc(item.id)}" title="Generate a local 1–10 sentence summary via Chrome Built-in Gemini Nano">✨ ${item.summary ? 'Re-summarize (AI)…' : 'Summarize (AI)…'}</button></li>`,
-        `<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`,
+        `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
         `<li><button data-action="open-watch-config" data-id="${esc(item.id)}" title="Watch this URL for updates in the Scanner tab">📡 ${isWatched ? 'Configure Scanner…' : 'Add to Scanner…'}</button></li>`,
         `<li><button data-action="open-snooze-modal" data-id="${esc(item.id)}" title="Set or edit a Resurface Later reminder timer">⏰ ${isSnoozed ? 'Edit Snooze…' : 'Snooze…'}</button></li>`,
         `<li><button data-action="open-move-bookmark" data-id="${esc(item.id)}" title="Promote this link into Chrome Bookmarks">★ Move to Bookmarks…</button></li>`,
         `<li><button data-action="edit-item" data-id="${esc(item.id)}" title="Edit title, URL, folder, note, highlight, or tags">Edit Link…</button></li>`,
         `<li><button data-action="add-inbox-link-in-folder" data-folder-id="${esc(parentFid)}" title="Add a new link in this folder">New Link Here…</button></li>`,
-        `<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`,
+        `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
         `<li><button data-action="delete-item" data-id="${esc(item.id)}" class="text-error" title="Delete this link from Tab Inbox (asks confirmation)">Delete Link…</button></li>`,
       ].filter(Boolean);
       showTreeContextMenu(ev.clientX, ev.clientY, rows.join(''));
@@ -3188,7 +3279,7 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
       `<li><button data-action="new-folder" data-space="bookmark" data-parent-id="${esc(fid)}" title="Create a new subfolder inside this folder">New Subfolder…</button></li>`,
     ];
     if (!isRoot) {
-      rows.push(`<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`);
+      rows.push(`<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`);
       rows.push(`<li><button data-action="rename-folder" data-folder-id="${esc(fid)}" title="Rename this folder in Chrome-Band and Chrome">Rename Folder…</button></li>`);
       rows.push(`<li><button data-action="delete-folder" data-folder-id="${esc(fid)}" class="text-error" title="Delete this folder and its contents (asks confirmation)">Delete Folder…</button></li>`);
     }
@@ -3208,12 +3299,12 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
       `<li><button data-action="open-live-preview" data-url="${esc(item.url)}" data-title="${esc(item.title)}" title="Open in a lightweight child WebView2 preview window (bypasses iframe blocks &amp; frees RAM on close)">🌐 Live Preview</button></li>`,
       `<li><button data-action="open-reader" data-id="${esc(item.id)}" title="Open cached offline Reader &amp; Snapshot Diff History">📖 Offline Reader / Diff…</button></li>`,
         `<li><button data-action="summarize-item" data-id="${esc(item.id)}" title="Generate a local 1–10 sentence summary via Chrome Built-in Gemini Nano">✨ ${item.summary ? 'Re-summarize (AI)…' : 'Summarize (AI)…'}</button></li>`,
-      `<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`,
+      `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
       `<li><button data-action="open-watch-config" data-id="${esc(item.id)}" title="Watch this bookmark for updates in the Scanner tab">📡 ${isWatched ? 'Configure Scanner…' : 'Add to Scanner…'}</button></li>`,
       `<li><button data-action="open-snooze-modal" data-id="${esc(item.id)}" title="Set or edit a Resurface Later reminder timer">⏰ ${isSnoozed ? 'Edit Snooze…' : 'Snooze…'}</button></li>`,
       `<li><button data-action="edit-item" data-id="${esc(item.id)}" title="Edit bookmark title, URL, folder, note, or tags">Edit Link…</button></li>`,
       `<li><button data-action="add-bookmark-in-folder" data-folder-id="${esc(parentFid)}" title="Create a new bookmark in this same folder">New Link Here…</button></li>`,
-      `<li class="my-0.5 border-t border-base-300 pointer-events-none"></li>`,
+      `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
       `<li><button data-action="delete-item" data-id="${esc(item.id)}" class="text-error" title="Delete this bookmark from Chrome-Band and Chrome (asks confirmation)">Delete Link…</button></li>`,
     ];
     showTreeContextMenu(ev.clientX, ev.clientY, rows.join(''));
@@ -3459,6 +3550,12 @@ tiny.api.on('live-tabs', (liveState) => {
 tiny.api.on('dock-changed', (dockState) => {
   state.settings.dock = dockState;
   renderDockControls();
+});
+
+tiny.api.on('navigate', (ev) => {
+  if (ev?.kind === 'crash' && (!ev.window || ev.window === 'main')) {
+    refreshBootstrap().catch(() => {});
+  }
 });
 
 // Phase 3.3: Shared offline flan-t5-small Web Worker responder (serves both main & Reader windows!)

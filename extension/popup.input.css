@@ -68,3 +68,15 @@ body {
   width: 360px;
   min-height: 240px;
 }
+
+/* Restore daisyUI v4 form-control / label-text block vertical rhythm in daisyUI v5 */
+.form-control {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.label-text {
+  display: block;
+  line-height: 1.35;
+}

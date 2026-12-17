@@ -5,7 +5,7 @@
   "size": "380x760",
   "minSize": "340x480",
   "id": "com.chromeband.app",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "minTinyjsVersion": "0.82.0",
   "portable": true,
   "windowPlacement": true,
