@@ -3,6 +3,7 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +32,7 @@ const { canonicalizeUrl, isStorableUrl, classifyLaunchUrl, isPrivateHostname } =
   'file:///' + path.join(backendDir, 'url.js').replaceAll('\\', '/')
 );
 const { SemanticEngine } = await import('file:///' + path.join(frontendDir, 'semantic.js').replaceAll('\\', '/'));
-const { isScannerEntryBroken, renderScannerView, formatMemoryGb, classifyChromeRamLevel, renderChromeRamCard } = await import(
+const { isScannerEntryBroken, renderScannerView, renderInboxTreeView, formatMemoryGb, classifyChromeRamLevel, renderChromeRamCard } = await import(
   'file:///' + path.join(frontendDir, 'ui.js').replaceAll('\\', '/')
 );
 
@@ -1964,6 +1965,129 @@ await test('v3 M02 & M04: real extension background.js re-checks discard eligibi
     assert.equal(rB2.opened, 0);
     assert.equal(rB2.skipped, 1);
     assert.equal(tabsMap.size, 3);
+  }
+});
+
+// ── Inbox CRUD & Auto-WAL Checkpointing Durability ────────────────────────────
+await test('Inbox CRUD & auto-WAL: folder/item create, update, move, cascade delete, and raw-file WAL checkpoint survive restarts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-inbox-crud-'));
+  const dbPath = path.join(tmpDir, 'chrome-band.sqlite');
+  const rawCopyPath = path.join(tmpDir, 'raw-copy-while-open.sqlite');
+
+  let db1 = null;
+  let dbRaw = null;
+  let db2 = null;
+  try {
+    db1 = new ChromeBandDB(dbPath);
+
+    // 1. Create Inbox folders (root + nested subfolder) and reject circular move
+    const fRoot = db1.createFolder({ space: 'inbox', name: 'Electronics', parentId: null });
+    const fSub = db1.createFolder({ space: 'inbox', name: 'MOSFETs', parentId: fRoot.id });
+    const fKeep = db1.createFolder({ space: 'inbox', name: 'Keepers', parentId: null });
+    assert.throws(() => db1.moveFolder(fRoot.id, fSub.id), /descendant/i);
+
+    // 2. Create Inbox items including duplicate URL multiplicity & child records (tags, snapshot, watch, embedding)
+    const i1 = db1.stashTab({ url: 'https://example.org/snubber', title: 'RC Snubber', folderId: null, tags: ['power'], note: 'initial' }).item;
+    const i1Dup = db1.stashTab({ url: 'https://example.org/snubber', title: 'RC Snubber Copy', folderId: fKeep.id }).item;
+    const iDel = db1.stashTab({ url: 'https://example.org/delete-me', title: 'Stale Link', folderId: fSub.id, tags: ['temp'] }).item;
+    const iStay = db1.stashTab({ url: 'https://example.org/stay', title: 'Keeper Link', folderId: fKeep.id }).item;
+
+    db1.saveSnapshot(iDel.id, { contentHash: 'h_del', extractedText: 'Cached text for deleted link' });
+    db1.upsertWatchConfig(iDel.id, { enabled: true, intervalMin: 60 });
+    db1.upsertEmbeddingsBatch([
+      { itemId: iDel.id, model: 'Xenova/bge-small-en-v1.5', textHash: 'th_del', vectorBytes: new Uint8Array(16) },
+    ]);
+
+    // 3. Update & move i1 into fSub via exact api.updateItem path (updateBookmarkAtomicWithSync)
+    const updated1 = db1.updateBookmarkAtomicWithSync(i1.id, {
+      title: 'RC Snubber Design',
+      url: 'https://example.org/snubber-v2',
+      folderId: fSub.id,
+      note: 'verified',
+      tags: ['power', 'emc'],
+    });
+    assert.equal(updated1.title, 'RC Snubber Design');
+    assert.equal(updated1.url, 'https://example.org/snubber-v2');
+    assert.equal(updated1.folder_id, fSub.id);
+    assert.deepEqual(updated1.tags.map((t) => t.name).sort(), ['emc', 'power']);
+
+    // 4. Rename subfolder, delete iDel (must cascade all child tables), and delete fRoot (must cascade fSub & safely unfile i1 to Unsorted)
+    const renamedSub = db1.renameBookmarkFolderAtomicWithSync(fSub.id, 'Gate Drive');
+    assert.equal(renamedSub.name, 'Gate Drive');
+
+    const delItemRes = db1.deleteItemAtomicWithSync(iDel.id);
+    assert.equal(delItemRes.deleted, true);
+    assert.equal(db1.getItem(iDel.id), null);
+    assert.equal(db1.listSnapshots(iDel.id).length, 0);
+    assert.equal(db1.getWatchConfig(iDel.id), null);
+    assert.equal(db1.listEmbeddings('Xenova/bge-small-en-v1.5').some((e) => e.item_id === iDel.id), false);
+
+    // Move i1 into fKeep before deleting fRoot, and move i1Dup into fSub so folder delete tests safe Unsorted fallback
+    db1.updateBookmarkAtomicWithSync(i1.id, { folderId: fKeep.id });
+    db1.updateBookmarkAtomicWithSync(i1Dup.id, { folderId: fSub.id });
+
+    const delFolderRes = db1.deleteFolderAtomicWithSync(fRoot.id);
+    assert.equal(delFolderRes.deleted, true);
+    assert.equal(db1.getFolder(fRoot.id), null);
+    assert.equal(db1.getFolder(fSub.id), null);
+    assert.equal(db1.getItem(i1Dup.id)?.folder_id, null, 'Deleting Inbox folder must move links safely to Unsorted');
+    assert.equal(db1.getItem(i1.id)?.folder_id, fKeep.id);
+    assert.equal(db1.getItem(iStay.id)?.folder_id, fKeep.id);
+
+    // Bookmark profile switch/archive must NEVER touch Inbox items or folders
+    db1.pairInitialProfileAtomic('prof_inbox_guard');
+    db1.archiveProfileMirror('prof_inbox_guard');
+    db1.setSetting('ui_expanded_inbox_folders', JSON.stringify(['__unsorted__', fKeep.id]));
+
+    // 5. Auto-WAL check: copy ONLY the main .sqlite file (WITHOUT -wal/-shm) while db1 is STILL OPEN!
+    // Without automatic WAL checkpointing after writes, recent creates/moves/deletes would be stranded in -wal!
+    fs.copyFileSync(dbPath, rawCopyPath);
+    dbRaw = new ChromeBandDB(rawCopyPath);
+    assert.deepEqual(dbRaw.listFolders('inbox').map((f) => f.name), ['Keepers'], 'Raw .sqlite copy must already contain folder CRUD via auto-WAL');
+    const rawItems = dbRaw.listItems({ space: 'inbox' });
+    assert.equal(rawItems.find((x) => x.id === iDel.id), undefined, 'Deleted link must NOT reappear in raw .sqlite copy');
+    assert.equal(rawItems.find((x) => x.id === i1.id)?.folder_id, fKeep.id, 'Moved link must already be in Keepers in raw .sqlite copy');
+    assert.equal(rawItems.find((x) => x.id === i1.id)?.title, 'RC Snubber Design');
+    assert.equal(rawItems.find((x) => x.id === i1Dup.id)?.folder_id, null, 'Unfiled link must stay in Unsorted');
+    assert.equal(rawItems.length, 3);
+    dbRaw.close();
+    dbRaw = null;
+
+    // 6. Clean close must truncate -wal, and full reopen from disk must reload exact Inbox tree state
+    db1.close();
+    db1 = null;
+    const walPath = `${dbPath}-wal`;
+    if (fs.existsSync(walPath)) {
+      assert.equal(fs.statSync(walPath).size, 0, 'Clean close must truncate WAL to 0 bytes');
+    }
+
+    db2 = new ChromeBandDB(dbPath);
+    const reloadedFolders = db2.listFolders('inbox');
+    const reloadedItems = db2.listItems({ space: 'inbox' });
+    const reloadedExpanded = JSON.parse(db2.getSetting('ui_expanded_inbox_folders', '[]'));
+
+    assert.deepEqual(reloadedFolders.map((f) => f.name), ['Keepers']);
+    assert.equal(reloadedItems.length, 3);
+    assert.equal(reloadedItems.find((x) => x.id === iDel.id), undefined, 'Deleted link must stay deleted after full restart');
+    assert.equal(reloadedItems.find((x) => x.id === i1.id)?.folder_id, fKeep.id);
+    assert.equal(reloadedItems.find((x) => x.id === i1Dup.id)?.folder_id, null);
+    assert.deepEqual(reloadedExpanded, ['__unsorted__', fKeep.id]);
+
+    const treeHtml = renderInboxTreeView(reloadedFolders, reloadedItems, {
+      expandedIds: new Set(reloadedExpanded),
+      selectedFolderId: fKeep.id,
+    });
+    assert.ok(treeHtml.includes('Keepers'));
+    assert.ok(treeHtml.includes('RC Snubber Design'));
+    assert.ok(treeHtml.includes('RC Snubber Copy'));
+    assert.equal(treeHtml.includes('Stale Link'), false);
+    db2.close();
+    db2 = null;
+  } finally {
+    try { dbRaw?.close(); } catch {}
+    try { db1?.close(); } catch {}
+    try { db2?.close(); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

@@ -39,14 +39,43 @@ export class ChromeBandDB {
     this.db = new Database(dbPath);
     this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA wal_autocheckpoint = 100;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this._migrate();
     this._ensureDefaults(initialPairingToken);
+    this.checkpointWal('PASSIVE');
+  }
+
+  checkpointWal(mode = 'PASSIVE') {
+    if (!this.db || this.dbPath === ':memory:' || Number(this._txDepth || 0) > 0) {
+      return { busy: 0, log: 0, checkpointed: 0, skipped: true };
+    }
+    const safeMode = ['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'].includes(String(mode || '').toUpperCase())
+      ? String(mode).toUpperCase()
+      : 'PASSIVE';
+    try {
+      const row = this._one(`PRAGMA wal_checkpoint(${safeMode})`);
+      return {
+        busy: Number(row?.busy || 0),
+        log: Number(row?.log || 0),
+        checkpointed: Number(row?.checkpointed || 0),
+        skipped: false,
+      };
+    } catch {
+      return { busy: 1, log: 0, checkpointed: 0, skipped: true };
+    }
+  }
+
+  _checkpointAfterWrite() {
+    if (Number(this._txDepth || 0) === 0) {
+      this.checkpointWal('PASSIVE');
+    }
   }
 
   close() {
     if (this.db) {
+      this.checkpointWal('TRUNCATE');
       this.db.close();
       this.db = null;
     }
@@ -80,9 +109,11 @@ export class ChromeBandDB {
     this._txDepth = depth + 1;
     if (depth === 0) {
       this.db.exec('BEGIN IMMEDIATE;');
+      let committed = false;
       try {
         const result = fn();
         this.db.exec('COMMIT;');
+        committed = true;
         return result;
       } catch (err) {
         try {
@@ -93,6 +124,9 @@ export class ChromeBandDB {
         throw err;
       } finally {
         this._txDepth = 0;
+        if (committed) {
+          this._checkpointAfterWrite();
+        }
       }
     }
     const sp = `cb_sp_${depth}`;
@@ -492,6 +526,7 @@ export class ChromeBandDB {
       key,
       String(value)
     );
+    this._checkpointAfterWrite();
   }
 
   getAllSettings() {
@@ -556,6 +591,7 @@ export class ChromeBandDB {
       now,
       now
     );
+    this._checkpointAfterWrite();
     return this.getFolder(id);
   }
 
@@ -563,6 +599,7 @@ export class ChromeBandDB {
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('Folder name is required');
     this._run('UPDATE folders SET name = ?, updated_at = ? WHERE id = ?', cleanName, Date.now(), id);
+    this._checkpointAfterWrite();
     return this.getFolder(id);
   }
 
@@ -576,6 +613,7 @@ export class ChromeBandDB {
       cursor = f?.parent_id || null;
     }
     this._run('UPDATE folders SET parent_id = ?, updated_at = ? WHERE id = ?', parentId || null, Date.now(), id);
+    this._checkpointAfterWrite();
     return this.getFolder(id);
   }
 
@@ -645,11 +683,13 @@ export class ChromeBandDB {
     if (existing) return existing;
     const id = newId('tag');
     this._run('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)', id, clean, color);
+    this._checkpointAfterWrite();
     return this._one('SELECT * FROM tags WHERE id = ?', id);
   }
 
   deleteTag(id) {
     this._run('DELETE FROM tags WHERE id = ?', id);
+    this._checkpointAfterWrite();
   }
 
   setItemTags(itemId, tagNames) {
@@ -857,6 +897,7 @@ export class ChromeBandDB {
       this.setItemTags(itemId, [...existingTags, ...tags]);
     }
 
+    this._checkpointAfterWrite();
     return { item: this.getItem(itemId), deduplicated, similarExistingCount };
   }
 
@@ -1013,6 +1054,7 @@ export class ChromeBandDB {
     }
     const clean = String(summary || '').trim();
     this._run('UPDATE items SET summary = ?, updated_at = ? WHERE id = ?', clean, Date.now(), itemId);
+    this._checkpointAfterWrite();
     return this.getItem(itemId);
   }
 
@@ -1078,6 +1120,7 @@ export class ChromeBandDB {
       now,
       itemId
     );
+    this._checkpointAfterWrite();
     return this.getItem(itemId);
   }
 
@@ -1111,6 +1154,7 @@ export class ChromeBandDB {
       now,
       now
     );
+    this._checkpointAfterWrite();
     return this.getItem(id);
   }
 
@@ -2297,11 +2341,13 @@ export class ChromeBandDB {
     const clean = String(name || '').trim();
     if (!clean) throw new Error('Session name is required');
     this._run('UPDATE sessions SET name = ?, is_auto_recovery = 0 WHERE id = ?', clean, id);
+    this._checkpointAfterWrite();
     return this.getSession(id);
   }
 
   deleteSession(id) {
     this._run('DELETE FROM sessions WHERE id = ?', id);
+    this._checkpointAfterWrite();
   }
 
   // ── Scanner Watch Configs & Snapshots ──────────────────────────────────────

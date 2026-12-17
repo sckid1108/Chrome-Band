@@ -482,6 +482,7 @@ export function onWindowClosed(id) {
   }
   if (!id || id === 'main') {
     docking?.suspendAppBar();
+    db?.checkpointWal('TRUNCATE');
   }
 }
 
