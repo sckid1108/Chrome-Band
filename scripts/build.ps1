@@ -80,6 +80,7 @@ try {
 
   $stagedDist = Join-Path $stageRoot 'dist'
   $stagedExe = Join-Path $stagedDist 'chrome-band.exe'
+  $stagedLauncher = Join-Path $stagedDist 'launcher.exe'
   $stagedRes = Join-Path $stagedDist 'resources'
   $repoExt = Join-Path $repoRoot 'extension'
 
@@ -126,6 +127,9 @@ try {
   if ((Get-Item $stagedExe).Length -lt 1048576) {
     throw "Staged build verification failed: chrome-band.exe is unexpectedly small ($((Get-Item $stagedExe).Length) bytes)"
   }
+  if (-not (Test-Path $stagedLauncher) -or (Get-Item $stagedLauncher).Length -lt 262144) {
+    throw "Staged build verification failed: missing or unexpectedly small launcher.exe at $stagedLauncher (required for TinyJS self-contained portable mode)"
+  }
   foreach ($rel in $requiredResourceFiles) {
     $full = Join-Path $stagedRes $rel
     if (-not (Test-Path $full) -or (Get-Item $full).Length -le 0) {
@@ -162,6 +166,10 @@ try {
   $pendingExe = Join-Path $targetDistDir "chrome-band.exe.new-$stageId"
   $oldExe = Join-Path $targetDistDir "chrome-band.exe.old-$stageId"
 
+  $targetLauncher = Join-Path $targetDistDir 'launcher.exe'
+  $pendingLauncher = Join-Path $targetDistDir "launcher.exe.new-$stageId"
+  $oldLauncher = Join-Path $targetDistDir "launcher.exe.old-$stageId"
+
   $targetRes = Join-Path $targetDistDir 'resources'
   $pendingRes = Join-Path $targetDistDir "resources.new-$stageId"
   $oldRes = Join-Path $targetDistDir "resources.old-$stageId"
@@ -171,8 +179,10 @@ try {
   $oldExt = Join-Path $targetDistDir "extension.old-$stageId"
 
   $priorExeHash = if (Test-Path $targetExe) { (Get-FileHash -Path $targetExe -Algorithm SHA256).Hash } else { '' }
+  $priorLauncherHash = if (Test-Path $targetLauncher) { (Get-FileHash -Path $targetLauncher -Algorithm SHA256).Hash } else { '' }
   $swapPlan = @(
     @{ Name = 'chrome-band.exe'; Target = $targetExe; Pending = $pendingExe; Backup = $oldExe; IsDir = $false; PriorSha256 = $priorExeHash },
+    @{ Name = 'launcher.exe'; Target = $targetLauncher; Pending = $pendingLauncher; Backup = $oldLauncher; IsDir = $false; PriorSha256 = $priorLauncherHash },
     @{ Name = 'resources'; Target = $targetRes; Pending = $pendingRes; Backup = $oldRes; IsDir = $true; PriorSha256 = '' },
     @{ Name = 'extension'; Target = $targetExt; Pending = $pendingExt; Backup = $oldExt; IsDir = $true; PriorSha256 = '' }
   )
@@ -180,6 +190,7 @@ try {
   try {
     # Phase A: Pre-stage all new artifacts into destination dir without modifying any live artifact
     Copy-Item -Path $stagedExe -Destination $pendingExe -Force
+    Copy-Item -Path $stagedLauncher -Destination $pendingLauncher -Force
     Copy-Item -Path $stagedRes -Destination $pendingRes -Recurse -Force
     # Copy ONLY declared extension runtime files (never stray archives or .input.css!)
     New-Item -ItemType Directory -Force -Path $pendingExt | Out-Null
@@ -282,9 +293,19 @@ try {
       Remove-Item -Path $journalPath -Force -ErrorAction SilentlyContinue
     }
 
+    # Ensure self-contained portable data/ directory exists beside chrome-band.exe (switches on TinyJS portable mode without ever touching existing user data!)
+    $targetDataDir = Join-Path $targetDistDir 'data'
+    if (-not (Test-Path $targetDataDir)) {
+      New-Item -ItemType Directory -Force -Path $targetDataDir | Out-Null
+    }
+    $portableMarker = Join-Path $targetDataDir '.portable'
+    if (-not (Test-Path $portableMarker)) {
+      'Chrome-Band self-contained portable data directory (keeps SQLite, WebView2, store.json, cache & logs out of AppData).' | Set-Content -Path $portableMarker -Encoding ascii
+    }
+
     Write-Host "==> Published verified $Mode build atomically to $targetDistDir (portable data untouched)."
   } finally {
-    foreach ($p in @($pendingExe, $pendingRes, $pendingExt)) {
+    foreach ($p in @($pendingExe, $pendingLauncher, $pendingRes, $pendingExt)) {
       if (Test-Path $p) {
         Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
       }

@@ -31,6 +31,9 @@ const { FaviconCache } = await import('file:///' + path.join(backendDir, 'favico
 const { canonicalizeUrl, isStorableUrl, classifyLaunchUrl, isPrivateHostname } = await import(
   'file:///' + path.join(backendDir, 'url.js').replaceAll('\\', '/')
 );
+const { isOsUserProfileAppDataPath, resolveSelfContainedDataDir } = await import(
+  'file:///' + path.join(backendDir, 'portable.js').replaceAll('\\', '/')
+);
 const { SemanticEngine } = await import('file:///' + path.join(frontendDir, 'semantic.js').replaceAll('\\', '/'));
 const { isScannerEntryBroken, renderScannerView, renderInboxTreeView, formatMemoryGb, classifyChromeRamLevel, renderChromeRamCard } = await import(
   'file:///' + path.join(frontendDir, 'ui.js').replaceAll('\\', '/')
@@ -2089,6 +2092,47 @@ await test('Inbox CRUD & auto-WAL: folder/item create, update, move, cascade del
     try { db2?.close(); } catch {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ── Self-Contained Portable Data Isolation (Zero AppData Writes) ──────────────
+await test('Portable isolation: rejects Windows AppData fallback, anchors to exeDir/data, and build ships launcher.exe + data/.portable', async () => {
+  // 1. Detects Windows AppData paths case-insensitively
+  assert.equal(isOsUserProfileAppDataPath('C:\\Users\\Alice\\AppData\\Roaming\\com.chromeband.app'), true);
+  assert.equal(isOsUserProfileAppDataPath('C:/Users/Alice/AppData/Local/com.chromeband.app/Cache'), true);
+  assert.equal(isOsUserProfileAppDataPath('D:\\Portable\\Chrome-Band\\data'), false);
+
+  // 2. If TinyJS ever returns an AppData path, resolver refuses it and anchors beside chrome-band.exe
+  assert.equal(
+    resolveSelfContainedDataDir({
+      appPathsData: 'C:\\Users\\Alice\\AppData\\Roaming\\com.chromeband.app',
+      exePath: 'D:\\Portable\\Chrome-Band\\chrome-band.exe',
+      cwd: 'C:\\Windows\\System32',
+    }),
+    'D:/Portable/Chrome-Band/data'
+  );
+
+  // 3. Valid portable paths.data stays intact; explicit env override wins
+  assert.equal(
+    resolveSelfContainedDataDir({
+      appPathsData: 'D:\\Portable\\Chrome-Band\\data',
+      exePath: 'D:\\Portable\\Chrome-Band\\chrome-band.exe',
+    }),
+    'D:/Portable/Chrome-Band/data'
+  );
+  assert.equal(
+    resolveSelfContainedDataDir({
+      envDataDir: 'E:\\CustomData\\',
+      appPathsData: 'D:\\Portable\\Chrome-Band\\data',
+    }),
+    'E:/CustomData'
+  );
+
+  // 4. Config & build script contract: tinyjs.json portable=true + build.ps1 ships launcher.exe & data/.portable
+  const cfg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'app', 'tinyjs.json'), 'utf8'));
+  assert.equal(cfg.portable, true, 'app/tinyjs.json must enable portable mode');
+  const buildPs1 = fs.readFileSync(path.join(repoRoot, 'scripts', 'build.ps1'), 'utf8');
+  assert.ok(buildPs1.includes("Name = 'launcher.exe'"), 'scripts/build.ps1 must publish launcher.exe for TinyJS portable mode');
+  assert.ok(buildPs1.includes("'.portable'"), 'scripts/build.ps1 must ensure data/.portable exists for TinyJS portable mode');
 });
 
 console.log(`\nALL ${passed} REVIEW REGRESSION TESTS PASSED!`);

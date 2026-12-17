@@ -10,6 +10,7 @@ import { DesktopBandController } from './docking.js';
 import { ChromeMemoryMonitor } from './chrome-memory.js';
 import { UrlScanner, extractReadableText, looksLikeRawHtml } from './scanner.js';
 import { isStorableUrl, classifyLaunchUrl } from './url.js';
+import { resolveSelfContainedDataDir } from './portable.js';
 
 const PROTECTED_CHROME_ROOT_IDS = new Set(['0', '1', '2', '3']);
 
@@ -246,9 +247,12 @@ async function ensureInitialized(app) {
 
   initPromise = (async () => {
     const paths = appRef ? await appRef.paths() : null;
-    const dataDir =
-      tjs.env.CHROME_BAND_DATA_DIR ||
-      (paths?.data ? paths.data : `${tjs.cwd}/data`);
+    const dataDir = resolveSelfContainedDataDir({
+      envDataDir: tjs.env.CHROME_BAND_DATA_DIR || '',
+      appPathsData: paths?.data || '',
+      exePath: tjs.exePath || '',
+      cwd: tjs.cwd || '',
+    });
 
     await tjs.makeDir(dataDir, { recursive: true });
     const cleanDataDir = dataDir.replace(/\\/g, '/').replace(/\/$/, '');

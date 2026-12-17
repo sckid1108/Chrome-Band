@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-16
+
+### Fixed
+- **Strict 100% Self-Contained Portable Storage (Zero `AppData\Roaming` / `AppData\Local` Writes)**:
+  - Fixed `scripts/build.ps1` and the portable release ZIP to ship the freshly built `launcher.exe` alongside `chrome-band.exe` AND pre-create `data/.portable` so TinyJS v0.82.0's `"portable": true` activates immediately on first launch from any extracted folder (keeping `store.json`, `WebView2/`, `Cache/`, `Logs/`, `chrome-band.sqlite`, `pairing.token`, `favicons/`, and `sounds/` strictly inside `<AppDir>/data/`).
+  - Added `resolveSelfContainedDataDir` (`app/src/backend/portable.js`) in `app/src/backend/main.js` to refuse any Windows `AppData\Roaming` or `AppData\Local` fallback path and always anchor application data beside `chrome-band.exe`.
+  - Expanded `pnpm test` to **37 passing tests** with portable data isolation checks.
+
 ## [0.8.2] - 2026-12-16
 
 ### Added
