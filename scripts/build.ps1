@@ -2,7 +2,8 @@ param(
   [ValidateSet('dev', 'release')]
   [string]$Mode = 'dev',
   [string]$OutDir = '',
-  [switch]$SkipCss
+  [switch]$SkipCss,
+  [string]$StageDistDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,8 +18,17 @@ function Assert-ExitZero([string]$StepName) {
   }
 }
 
+function Assert-PathWithinRoot([string]$CandidatePath, [string]$RootDir) {
+  $fullRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/')
+  $fullCand = [System.IO.Path]::GetFullPath($CandidatePath).TrimEnd('\', '/')
+  if ($fullCand -ieq $fullRoot) { return }
+  if (-not $fullCand.StartsWith("$fullRoot\", [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing unsafe path outside publication root ($fullRoot): $fullCand"
+  }
+}
+
 # 1. Compile CSS first (fail fast before touching any binaries or staging!)
-if (-not $SkipCss) {
+if (-not $SkipCss -and -not $StageDistDir) {
   Write-Host "==> Building CSS bundles ($Mode)..."
   Push-Location $repoRoot
   try {
@@ -37,48 +47,52 @@ $stageRoot = Join-Path $env:TEMP "chromeband-stage-$stageId"
 New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 
 try {
-  Write-Host "==> Staging clean app sources in $stageRoot..."
-  Copy-Item -Path (Join-Path $appDir 'src') -Destination (Join-Path $stageRoot 'src') -Recurse -Force
-  if (Test-Path (Join-Path $appDir 'assets')) {
-    Copy-Item -Path (Join-Path $appDir 'assets') -Destination (Join-Path $stageRoot 'assets') -Recurse -Force
-  }
-  if (Test-Path (Join-Path $appDir 'resources')) {
-    Copy-Item -Path (Join-Path $appDir 'resources') -Destination (Join-Path $stageRoot 'resources') -Recurse -Force
-  }
-  # Ensure standalone transformers.min.js is copied from node_modules into staged resources/ai/
-  $nmTransformers = Join-Path $repoRoot 'node_modules\@huggingface\transformers\dist\transformers.min.js'
-  $stagedAiDir = Join-Path $stageRoot 'resources\ai'
-  if (Test-Path $nmTransformers) {
-    New-Item -ItemType Directory -Force -Path $stagedAiDir | Out-Null
-    Copy-Item -Path $nmTransformers -Destination (Join-Path $stagedAiDir 'transformers.min.js') -Force
-  }
-  Copy-Item -Path (Join-Path $appDir 'tinyjs.json') -Destination (Join-Path $stageRoot 'tinyjs.json') -Force
+  if ($StageDistDir) {
+    $stagedDist = (Resolve-Path $StageDistDir).Path
+  } else {
+    Write-Host "==> Staging clean app sources in $stageRoot..."
+    Copy-Item -Path (Join-Path $appDir 'src') -Destination (Join-Path $stageRoot 'src') -Recurse -Force
+    if (Test-Path (Join-Path $appDir 'assets')) {
+      Copy-Item -Path (Join-Path $appDir 'assets') -Destination (Join-Path $stageRoot 'assets') -Recurse -Force
+    }
+    if (Test-Path (Join-Path $appDir 'resources')) {
+      Copy-Item -Path (Join-Path $appDir 'resources') -Destination (Join-Path $stageRoot 'resources') -Recurse -Force
+    }
+    # Ensure standalone transformers.min.js is copied from node_modules into staged resources/ai/
+    $nmTransformers = Join-Path $repoRoot 'node_modules\@huggingface\transformers\dist\transformers.min.js'
+    $stagedAiDir = Join-Path $stageRoot 'resources\ai'
+    if (Test-Path $nmTransformers) {
+      New-Item -ItemType Directory -Force -Path $stagedAiDir | Out-Null
+      Copy-Item -Path $nmTransformers -Destination (Join-Path $stagedAiDir 'transformers.min.js') -Force
+    }
+    Copy-Item -Path (Join-Path $appDir 'tinyjs.json') -Destination (Join-Path $stageRoot 'tinyjs.json') -Force
 
-  # Strictly verify zero user data entered staging
-  $stagedData = Join-Path $stageRoot 'data'
-  if (Test-Path $stagedData) {
-    Remove-Item -Path $stagedData -Recurse -Force
-  }
+    # Strictly verify zero user data entered staging
+    $stagedData = Join-Path $stageRoot 'data'
+    if (Test-Path $stagedData) {
+      Remove-Item -Path $stagedData -Recurse -Force
+    }
 
-  # In release mode, disable DevTools ONLY inside the staged tinyjs.json copy
-  if ($Mode -eq 'release') {
-    $stagedCfgPath = Join-Path $stageRoot 'tinyjs.json'
-    $cfgObj = Get-Content -Path $stagedCfgPath -Raw | ConvertFrom-Json
-    $cfgObj.debug = $false
-    $cfgObj | ConvertTo-Json -Depth 16 | Set-Content -Path $stagedCfgPath -Encoding utf8
-  }
+    # In release mode, disable DevTools ONLY inside the staged tinyjs.json copy
+    if ($Mode -eq 'release') {
+      $stagedCfgPath = Join-Path $stageRoot 'tinyjs.json'
+      $cfgObj = Get-Content -Path $stagedCfgPath -Raw | ConvertFrom-Json
+      $cfgObj.debug = $false
+      $cfgObj | ConvertTo-Json -Depth 16 | Set-Content -Path $stagedCfgPath -Encoding utf8
+    }
 
-  # 3. Compile TinyJS executable inside isolated staging directory
-  Write-Host "==> Running tinyjs build ($Mode) in isolated staging..."
-  Push-Location $stageRoot
-  try {
-    tinyjs build
-    Assert-ExitZero 'tinyjs build'
-  } finally {
-    Pop-Location
-  }
+    # 3. Compile TinyJS executable inside isolated staging directory
+    Write-Host "==> Running tinyjs build ($Mode) in isolated staging..."
+    Push-Location $stageRoot
+    try {
+      tinyjs build
+      Assert-ExitZero 'tinyjs build'
+    } finally {
+      Pop-Location
+    }
 
-  $stagedDist = Join-Path $stageRoot 'dist'
+    $stagedDist = Join-Path $stageRoot 'dist'
+  }
   $stagedExe = Join-Path $stagedDist 'chrome-band.exe'
   $stagedLauncher = Join-Path $stagedDist 'launcher.exe'
   $stagedRes = Join-Path $stagedDist 'resources'
@@ -148,8 +162,9 @@ try {
 
   # 4. Acquire exclusive publication lock & perform journaled multi-artifact swap (never touching $targetDistDir/data)
   New-Item -ItemType Directory -Force -Path $targetDistDir | Out-Null
-  $lockPath = Join-Path $targetDistDir '.build.lock'
-  $journalPath = Join-Path $targetDistDir '.swap-journal.json'
+  $resolvedTargetRoot = [System.IO.Path]::GetFullPath($targetDistDir)
+  $lockPath = Join-Path $resolvedTargetRoot '.build.lock'
+  $journalPath = Join-Path $resolvedTargetRoot '.swap-journal.json'
   $lockStream = $null
   try {
     $lockStream = [System.IO.File]::Open(
@@ -159,24 +174,24 @@ try {
       [System.IO.FileShare]::None
     )
   } catch {
-    throw "Another build is currently publishing to $targetDistDir (could not acquire $lockPath): $_"
+    throw "Another build is currently publishing to $resolvedTargetRoot (could not acquire $lockPath): $_"
   }
 
-  $targetExe = Join-Path $targetDistDir 'chrome-band.exe'
-  $pendingExe = Join-Path $targetDistDir "chrome-band.exe.new-$stageId"
-  $oldExe = Join-Path $targetDistDir "chrome-band.exe.old-$stageId"
+  $targetExe = Join-Path $resolvedTargetRoot 'chrome-band.exe'
+  $pendingExe = Join-Path $resolvedTargetRoot "chrome-band.exe.new-$stageId"
+  $oldExe = Join-Path $resolvedTargetRoot "chrome-band.exe.old-$stageId"
 
-  $targetLauncher = Join-Path $targetDistDir 'launcher.exe'
-  $pendingLauncher = Join-Path $targetDistDir "launcher.exe.new-$stageId"
-  $oldLauncher = Join-Path $targetDistDir "launcher.exe.old-$stageId"
+  $targetLauncher = Join-Path $resolvedTargetRoot 'launcher.exe'
+  $pendingLauncher = Join-Path $resolvedTargetRoot "launcher.exe.new-$stageId"
+  $oldLauncher = Join-Path $resolvedTargetRoot "launcher.exe.old-$stageId"
 
-  $targetRes = Join-Path $targetDistDir 'resources'
-  $pendingRes = Join-Path $targetDistDir "resources.new-$stageId"
-  $oldRes = Join-Path $targetDistDir "resources.old-$stageId"
+  $targetRes = Join-Path $resolvedTargetRoot 'resources'
+  $pendingRes = Join-Path $resolvedTargetRoot "resources.new-$stageId"
+  $oldRes = Join-Path $resolvedTargetRoot "resources.old-$stageId"
 
-  $targetExt = Join-Path $targetDistDir 'extension'
-  $pendingExt = Join-Path $targetDistDir "extension.new-$stageId"
-  $oldExt = Join-Path $targetDistDir "extension.old-$stageId"
+  $targetExt = Join-Path $resolvedTargetRoot 'extension'
+  $pendingExt = Join-Path $resolvedTargetRoot "extension.new-$stageId"
+  $oldExt = Join-Path $resolvedTargetRoot "extension.old-$stageId"
 
   $priorExeHash = if (Test-Path $targetExe) { (Get-FileHash -Path $targetExe -Algorithm SHA256).Hash } else { '' }
   $priorLauncherHash = if (Test-Path $targetLauncher) { (Get-FileHash -Path $targetLauncher -Algorithm SHA256).Hash } else { '' }
@@ -188,6 +203,38 @@ try {
   )
 
   try {
+    # M02 (Review v4): Under the destination lock, refuse publication if an unresolved swap journal already exists!
+    # Never silently overwrite an earlier recovery map.
+    if (Test-Path $journalPath) {
+      throw "Refusing publication: unresolved swap journal already exists at $journalPath. Inspect and resolve the prior recovery journal before publishing a new build."
+    }
+
+    # Validate every swap path stays strictly inside $resolvedTargetRoot before touching anything
+    foreach ($item in $swapPlan) {
+      Assert-PathWithinRoot -CandidatePath $item.Target -RootDir $resolvedTargetRoot
+      Assert-PathWithinRoot -CandidatePath $item.Pending -RootDir $resolvedTargetRoot
+      Assert-PathWithinRoot -CandidatePath $item.Backup -RootDir $resolvedTargetRoot
+    }
+
+    # M02 (Review v4): Prepare portable data/ directory & .portable marker BEFORE Phase B activation
+    # (preserves any pre-existing user data; fails cleanly before swapping if marker creation is denied!)
+    $targetDataDir = Join-Path $resolvedTargetRoot 'data'
+    $portableMarker = Join-Path $targetDataDir '.portable'
+    Assert-PathWithinRoot -CandidatePath $targetDataDir -RootDir $resolvedTargetRoot
+    Assert-PathWithinRoot -CandidatePath $portableMarker -RootDir $resolvedTargetRoot
+    if (-not (Test-Path $targetDataDir)) {
+      New-Item -ItemType Directory -Force -Path $targetDataDir | Out-Null
+    }
+    if (-not (Test-Path $portableMarker -PathType Leaf)) {
+      if (Test-Path $portableMarker -PathType Container) {
+        throw "Portable marker path $portableMarker is a directory; refusing to activate build without valid .portable marker file."
+      }
+      'Chrome-Band self-contained portable data directory (keeps SQLite, WebView2, store.json, cache & logs out of AppData).' | Set-Content -Path $portableMarker -Encoding ascii
+    }
+    if (-not (Test-Path $portableMarker -PathType Leaf) -or (Get-Item $portableMarker).Length -le 0) {
+      throw "Portable marker verification failed before activation: missing or empty $portableMarker"
+    }
+
     # Phase A: Pre-stage all new artifacts into destination dir without modifying any live artifact
     Copy-Item -Path $stagedExe -Destination $pendingExe -Force
     Copy-Item -Path $stagedLauncher -Destination $pendingLauncher -Force
@@ -202,16 +249,17 @@ try {
       Copy-Item -Path $srcFile -Destination $dstFile -Force
     }
 
-    # M05 (Review v3): Persist swap journal BEFORE the first rename so interrupted swaps have an explicit recovery record
+    # M05 (Review v3) + M02 (Review v4): Persist swap journal BEFORE the first rename
     @{
       stageId = $stageId
       mode = $Mode
+      destinationRoot = $resolvedTargetRoot
       status = 'swapping'
       startedAt = (Get-Date).ToString('o')
       artifacts = $swapPlan
     } | ConvertTo-Json -Depth 6 | Set-Content -Path $journalPath -Encoding utf8
 
-    # Phase B: Transactional swap with verified, error-capturing rollback across exe + resources + extension
+    # Phase B: Transactional swap with verified postconditions & error-capturing rollback
     $movedToBackup = @()
     $activated = @()
     try {
@@ -225,6 +273,16 @@ try {
         Move-Item -Path $item.Pending -Destination $item.Target -Force
         $activated += $item
       }
+
+      # M02 (Review v4): Verify ALL required postconditions (including .portable marker) BEFORE retiring backups or journal!
+      foreach ($item in $swapPlan) {
+        if (-not (Test-Path $item.Target)) {
+          throw "Post-activation verification failed: missing $($item.Target)"
+        }
+      }
+      if (-not (Test-Path $portableMarker -PathType Leaf) -or (Get-Item $portableMarker).Length -le 0) {
+        throw "Post-activation verification failed: missing or empty portable marker $portableMarker"
+      }
     } catch {
       $swapErr = "$_"
       $rollbackErrors = @()
@@ -232,6 +290,7 @@ try {
       for ($i = $activated.Count - 1; $i -ge 0; $i--) {
         $item = $activated[$i]
         try {
+          Assert-PathWithinRoot -CandidatePath $item.Target -RootDir $resolvedTargetRoot
           if (Test-Path $item.Target) {
             Remove-Item -Path $item.Target -Recurse:$item.IsDir -Force
           }
@@ -242,6 +301,8 @@ try {
       for ($i = $movedToBackup.Count - 1; $i -ge 0; $i--) {
         $item = $movedToBackup[$i]
         try {
+          Assert-PathWithinRoot -CandidatePath $item.Backup -RootDir $resolvedTargetRoot
+          Assert-PathWithinRoot -CandidatePath $item.Target -RootDir $resolvedTargetRoot
           if (Test-Path $item.Backup) {
             if (Test-Path $item.Target) {
               $rollbackErrors += "Target still present at $($item.Target); backup preserved at $($item.Backup)"
@@ -273,6 +334,7 @@ try {
         @{
           stageId = $stageId
           mode = $Mode
+          destinationRoot = $resolvedTargetRoot
           status = 'incomplete-rollback'
           failedAt = (Get-Date).ToString('o')
           swapError = $swapErr
@@ -283,7 +345,7 @@ try {
       }
     }
 
-    # Phase C: Clean up old backups & swap journal only after every artifact activated cleanly
+    # Phase C: Retire old backups & swap journal ONLY after every artifact and .portable postcondition verified cleanly
     foreach ($item in $swapPlan) {
       if (Test-Path $item.Backup) {
         Remove-Item -Path $item.Backup -Recurse:$item.IsDir -Force -ErrorAction SilentlyContinue
@@ -293,17 +355,7 @@ try {
       Remove-Item -Path $journalPath -Force -ErrorAction SilentlyContinue
     }
 
-    # Ensure self-contained portable data/ directory exists beside chrome-band.exe (switches on TinyJS portable mode without ever touching existing user data!)
-    $targetDataDir = Join-Path $targetDistDir 'data'
-    if (-not (Test-Path $targetDataDir)) {
-      New-Item -ItemType Directory -Force -Path $targetDataDir | Out-Null
-    }
-    $portableMarker = Join-Path $targetDataDir '.portable'
-    if (-not (Test-Path $portableMarker)) {
-      'Chrome-Band self-contained portable data directory (keeps SQLite, WebView2, store.json, cache & logs out of AppData).' | Set-Content -Path $portableMarker -Encoding ascii
-    }
-
-    Write-Host "==> Published verified $Mode build atomically to $targetDistDir (portable data untouched)."
+    Write-Host "==> Published verified $Mode build atomically to $resolvedTargetRoot (portable data untouched)."
   } finally {
     foreach ($p in @($pendingExe, $pendingLauncher, $pendingRes, $pendingExt)) {
       if (Test-Path $p) {

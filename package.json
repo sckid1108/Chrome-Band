@@ -1,6 +1,6 @@
 {
   "name": "chrome-band-workspace",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "private": true,
   "description": "Chrome-Band portable desktop app (TinyJS) + Chrome MV3 extension",
   "scripts": {

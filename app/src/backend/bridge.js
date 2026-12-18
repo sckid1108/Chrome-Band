@@ -256,7 +256,7 @@ export class ExtensionBridge {
       return jsonResponse({
         ok: true,
         app: 'Chrome-Band',
-        version: '0.8.3',
+        version: '0.8.4',
         port: this.port,
         connected: this.isConnected(),
       });
@@ -790,7 +790,6 @@ export class ExtensionBridge {
         boundCount: 0,
         ambiguousCount: 0,
         reviewCount: 0,
-        confirmedUncreatedIds: new Set(),
       };
     }
 
@@ -801,7 +800,6 @@ export class ExtensionBridge {
     let boundCount = 0;
     let ambiguousCount = 0;
     let reviewCount = 0;
-    const confirmedUncreatedIds = new Set();
 
     for (const item of uncertainOps) {
       if (!item.localId) {
@@ -847,26 +845,23 @@ export class ExtensionBridge {
         if (!alreadyBound) matches.push(n);
       }
 
-      if (matches.length === 1) {
-        // Only bind an existing still-live local row — confirmedCreation: false guarantees zero auto-deletion!
-        const bindRes = this.db.bindChromeIdAndDeleteSyncOp({
-          syncOpId: item.id,
-          entityType: item.entityType,
-          localId: item.localId,
-          chromeBookmarkId: matches[0].id,
-          expectedRevision: item.revision,
-          confirmedCreation: false,
-        });
-        if (bindRes?.bound) boundCount++;
-        else if (bindRes?.reviewRequired) reviewCount++;
-      } else if (matches.length > 1) {
-        // Ambiguous: preserve for user review rather than guessing or duplicating!
-        this.db.markSyncOpStatus(item.id, {
-          status: 'review',
-          lastError: `Ambiguous reconciliation (${matches.length} matching Chrome nodes) — review required`,
-          incrementAttempt: false,
-        });
-        ambiguousCount++;
+      if (matches.length >= 1) {
+        // C02 (Review v4): NEVER turn a speculative title/parent/URL match into permanent writable authority!
+        // Persist candidate match(es) separately on the review record until explicit user association or dismissal.
+        const candidateSummaries = matches.map((n) => ({
+          id: String(n.id),
+          title: String(n.title || ''),
+          url: String(n.url || ''),
+          parentId: n.parentId != null ? String(n.parentId) : '',
+          childCount: Array.isArray(n.children) ? n.children.length : 0,
+        }));
+        const reason =
+          matches.length === 1
+            ? `Timed-out create matched candidate Chrome ${isFolder ? 'folder' : 'bookmark'} #${matches[0].id} by name/parent — explicit review & association required before binding`
+            : `Ambiguous reconciliation (${matches.length} matching Chrome nodes) — explicit review required`;
+        this.db.markUncertainCreateForReview(item.id, { candidates: candidateSummaries, reason });
+        if (matches.length > 1) ambiguousCount++;
+        reviewCount++;
       } else {
         // H01 (Review v3): Even on a valid tree, absence at the original name/parent cannot distinguish
         // an unexecuted write from a renamed/moved node — keep for review instead of issuing a blind 2nd create!
@@ -879,7 +874,7 @@ export class ExtensionBridge {
       }
     }
 
-    return { treeOk: true, boundCount, ambiguousCount, reviewCount, confirmedUncreatedIds };
+    return { treeOk: true, boundCount, ambiguousCount, reviewCount };
   }
 
   async _flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync = false } = {}) {
@@ -893,7 +888,6 @@ export class ExtensionBridge {
     let failed = 0;
     let skipped = 0;
     let cachedTreeForReconcile = null;
-    let confirmedUncreatedIds = new Set();
 
     // H01/H02: One validated reconciliation pass per flush batch if any uncertain creates exist!
     const initialOps = this.db.listSyncOps({ includeFailed: false, ownerProfileId: expectedOwner });
@@ -916,7 +910,6 @@ export class ExtensionBridge {
           };
         }
         flushed += rec.boundCount;
-        confirmedUncreatedIds = rec.confirmedUncreatedIds;
       } catch {
         // Tree read failed -> DO NOT treat uncertain creates as uncreated! Keep them uncertain and abort flush.
         return {
@@ -949,8 +942,8 @@ export class ExtensionBridge {
           continue;
         }
 
-        // H02: Never re-run an uncertain create unless this batch's verified tree confirmed it was NOT created!
-        if (item.op === 'bookmarks.create' && item.status === 'uncertain' && !confirmedUncreatedIds.has(item.id)) {
+        // C02 (Review v4): Never blindly replay an uncertain create — only explicit review/reconciliation resolves it!
+        if (item.op === 'bookmarks.create' && item.status === 'uncertain') {
           skipped++;
           continue;
         }
@@ -1059,15 +1052,32 @@ export class ExtensionBridge {
             resolvedPayload.parentId = parentRes.parentId;
           }
 
-          // C01 (Review v3): For compensating folder removeTree, re-read the exact folder first and
-          // REFUSE automatic recursive deletion if it has acquired any children in Chrome!
-          if (item.op === 'bookmarks.removeTree' && item.payload?.compensating && item.payload?.checkEmptyFolder) {
-            const sub = await this.callExtension('bookmarks.getSubTree', { id: targetRes.id }).catch(() => null);
+          // C01 (Review v4): Compensating folder deletion MUST NEVER dispatch bookmarks.removeTree!
+          // Always downgrade to empty-folder-only bookmarks.remove, and require a verified empty children array before dispatch.
+          const isCompensating = Boolean(item.payload?.compensating);
+          let dispatchOp = item.op;
+          if (isCompensating && dispatchOp === 'bookmarks.removeTree') {
+            dispatchOp = 'bookmarks.remove';
+          }
+          if (isCompensating && item.payload?.checkEmptyFolder) {
+            let sub = null;
+            let subErr = null;
+            try {
+              sub = await this.callExtension('bookmarks.getSubTree', { id: targetRes.id });
+            } catch (err) {
+              subErr = String(err?.message || err);
+            }
             const node = Array.isArray(sub) ? sub[0] : sub;
-            if (node && Array.isArray(node.children) && node.children.length > 0) {
+            const hasVerifiedEmptyChildren = Boolean(node && Array.isArray(node.children) && node.children.length === 0);
+            if (!hasVerifiedEmptyChildren) {
+              const reason = subErr
+                ? `Compensating delete paused: could not verify Chrome folder ${targetRes.id} is empty (${subErr})`
+                : !node || !Array.isArray(node.children)
+                  ? `Compensating delete paused: incomplete subtree response for Chrome folder ${targetRes.id}`
+                  : `Refused compensating delete of Chrome folder ${targetRes.id}: folder contains ${node.children.length} child item(s)`;
               this.db.markSyncOpStatus(item.id, {
                 status: 'review',
-                lastError: `Refused automatic recursive delete of Chrome folder ${targetRes.id}: folder contains ${node.children.length} child item(s)`,
+                lastError: reason,
                 incrementAttempt: false,
               });
               failed++;
@@ -1076,12 +1086,19 @@ export class ExtensionBridge {
           }
 
           this.db.markSyncOpInFlight(item.id, true);
-          await this.callExtension(item.op, resolvedPayload);
+          await this.callExtension(dispatchOp, resolvedPayload);
           this.db.deleteSyncOp(item.id);
           flushed++;
           progressedThisPass = true;
         } catch (err) {
           const errMsg = String(err?.message || err);
+          // C01 (Review v4): If a compensating delete fails (e.g. Chrome's bookmarks.remove rejected a newly-populated folder or reply lost),
+          // keep it in 'review' rather than retrying blindly or escalating to removeTree!
+          if (item.payload?.compensating) {
+            this.db.markSyncOpStatus(item.id, { status: 'review', lastError: errMsg, incrementAttempt: false });
+            failed++;
+            continue;
+          }
           if (isDefinitiveChromeRejection(err)) {
             this.db.markSyncOpStatus(item.id, { status: 'failed', lastError: errMsg });
             failed++;

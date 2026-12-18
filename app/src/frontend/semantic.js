@@ -619,23 +619,31 @@ export class SemanticEngine {
       this.indexProgress.total = items.length;
       this.indexProgress.bytes = data.stats?.bytes || 0;
 
-      // Load persisted SQLite BLOB vectors into memory
+      // Load persisted SQLite BLOB vectors into memory (v4 M01: track urlRevision too)
       this.itemVectors.clear();
       for (const row of data.embeddings || []) {
         const f32 = base64ToFloat32(row.vectorB64);
         if (f32 && f32.length > 0) {
-          this.itemVectors.set(row.itemId, { textHash: row.textHash || '', vector: f32 });
+          this.itemVectors.set(row.itemId, {
+            textHash: row.textHash || '',
+            urlRevision: Number(row.urlRevision || 1),
+            vector: f32,
+          });
         }
       }
 
-      // Determine items needing embedding (new or content changed)
+      // Determine items needing embedding (new, content changed, or url_revision changed)
       const toEmbed = [];
       for (const item of items) {
+        const curRev = Number(item.url_revision || 1);
         const text = buildItemEmbeddingText(item);
-        const textHash = fnv1aHash(text);
+        const textHash = fnv1aHash(`rev:${curRev}\n${text}`);
         const existing = this.itemVectors.get(item.id);
-        if (!existing || existing.textHash !== textHash) {
-          toEmbed.push({ item, text, textHash });
+        if (!existing || existing.textHash !== textHash || existing.urlRevision !== curRev) {
+          if (existing && existing.urlRevision !== curRev) {
+            this.itemVectors.delete(item.id);
+          }
+          toEmbed.push({ item, text, textHash, urlRevision: curRev });
         }
       }
 
@@ -661,11 +669,12 @@ export class SemanticEngine {
           const buf = res.buffers?.[j];
           if (!buf) continue;
           const f32 = new Float32Array(buf);
-          const { item, textHash } = slice[j];
-          this.itemVectors.set(item.id, { textHash, vector: f32 });
+          const { item, textHash, urlRevision } = slice[j];
+          this.itemVectors.set(item.id, { textHash, urlRevision, vector: f32 });
           saveEntries.push({
             itemId: item.id,
             textHash,
+            urlRevision,
             vectorB64: float32ToBase64(f32),
           });
           if (item.space === 'inbox' && !item.folder_id) {

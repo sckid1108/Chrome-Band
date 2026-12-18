@@ -22,17 +22,61 @@ let scanner = null;
 let soundLibrary = null;
 let appRef = null;
 let tokenFilePath = null;
+let resolvedDataDir = '';
 let activePreviewWinId = null;
 let lastPreviewSpec = null;
 let previewSeq = 0;
 let activeReaderWinOpen = false;
 let pendingReaderState = null;
 let isWindowVisible = true;
-let initPromise = null;
 let shutdownPromise = null;
 const crashRecoveryHistory = new Map(); // windowId -> timestamps[]
 const pendingOfflineAi = new Map();
 let offlineAiSeq = 1;
+
+// v4 M04: Reusable atomic single-flight initializer.
+// Resources are created in a temporary context, cleaned up completely on failure,
+// and published ONLY after every required startup step succeeds; failed promises
+// are cleared so transient storage/lock errors can retry cleanly.
+export function createSingleFlightInitializer({ build, publish, cleanup }) {
+  let ready = false;
+  let inFlight = null;
+
+  return {
+    isReady() {
+      return ready;
+    },
+    async ensure(...args) {
+      if (ready) return;
+      if (inFlight) return inFlight;
+
+      const ctx = {};
+      const run = (async () => {
+        try {
+          await build(ctx, ...args);
+          publish(ctx);
+          ready = true;
+        } catch (err) {
+          try {
+            await cleanup(ctx);
+          } catch {
+            // Best-effort cleanup of partially opened handles
+          }
+          throw err;
+        } finally {
+          inFlight = null;
+        }
+      })();
+
+      inFlight = run;
+      return run;
+    },
+    reset() {
+      ready = false;
+      inFlight = null;
+    },
+  };
+}
 
 function isTransientWebViewDisconnect(err) {
   const msg = String(err?.message || err || '');
@@ -240,13 +284,18 @@ async function writeSavedTokenFile(filePath, token) {
   }
 }
 
-async function ensureInitialized(app) {
-  if (app) appRef = app;
-  if (db && bridge) return;
-  if (initPromise) return initPromise;
+async function cleanupInitContext(ctx) {
+  if (!ctx) return;
+  try { ctx.scanner?.stop(); } catch {}
+  try { ctx.docking?.cleanup(); } catch {}
+  try { await ctx.bridge?.stop(); } catch {}
+  try { ctx.db?.close(); } catch {}
+}
 
-  initPromise = (async () => {
-    const paths = appRef ? await appRef.paths() : null;
+const backendInitializer = createSingleFlightInitializer({
+  async build(ctx, app) {
+    const targetApp = app || appRef;
+    const paths = targetApp ? await targetApp.paths() : null;
     const dataDir = resolveSelfContainedDataDir({
       envDataDir: tjs.env.CHROME_BAND_DATA_DIR || '',
       appPathsData: paths?.data || '',
@@ -257,25 +306,28 @@ async function ensureInitialized(app) {
     await tjs.makeDir(dataDir, { recursive: true });
     const cleanDataDir = dataDir.replace(/\\/g, '/').replace(/\/$/, '');
     const dbPath = `${cleanDataDir}/chrome-band.sqlite`;
-    tokenFilePath = `${cleanDataDir}/pairing.token`;
+    const localTokenFilePath = `${cleanDataDir}/pairing.token`;
 
-    const existingFileToken = await readSavedTokenFile(tokenFilePath);
-    db = new ChromeBandDB(dbPath, { initialPairingToken: existingFileToken });
-    const faviconCache = new FaviconCache(cleanDataDir, { db });
-    soundLibrary = new SoundLibrary(cleanDataDir);
+    const existingFileToken = await readSavedTokenFile(localTokenFilePath);
+    const localDb = new ChromeBandDB(dbPath, { initialPairingToken: existingFileToken });
+    ctx.db = localDb;
+
+    const faviconCache = new FaviconCache(cleanDataDir, { db: localDb });
+    const localSoundLibrary = new SoundLibrary(cleanDataDir);
+    ctx.soundLibrary = localSoundLibrary;
 
     // Mirror permanent token into pairing.token beside the DB so it never changes unless "New Token" is clicked.
-    const activeToken = db.getSetting('pairing_token', '');
+    const activeToken = localDb.getSetting('pairing_token', '');
     if (activeToken && activeToken !== existingFileToken) {
-      await writeSavedTokenFile(tokenFilePath, activeToken);
+      await writeSavedTokenFile(localTokenFilePath, activeToken);
     }
     const resourcesRoot = (paths?.resources || `${tjs.cwd}/resources`).replace(/\\/g, '/').replace(/\/$/, '');
     const aiAssetsDir = `${resourcesRoot}/ai`;
 
-    bridge = new ExtensionBridge({
-      db,
+    const localBridge = new ExtensionBridge({
+      db: localDb,
       faviconCache,
-      soundLibrary,
+      soundLibrary: localSoundLibrary,
       aiAssetsDir,
       onStateChange: (liveState) => {
         if (appRef) appRef.push('live-tabs', liveState);
@@ -285,8 +337,8 @@ async function ensureInitialized(app) {
       },
       onExtensionConnected: async () => {
         try {
-          await bridge.syncBookmarksFull();
-          await bridge.callExtension('tabs.requestSnapshot', {});
+          await localBridge.syncBookmarksFull();
+          await localBridge.callExtension('tabs.requestSnapshot', {});
         } catch {
           // Extension may reconnect shortly
         }
@@ -301,7 +353,7 @@ async function ensureInitialized(app) {
       },
       onItemsStashed: (items) => {
         // H04: Never schedule automatic background fetches when offline mode is enabled!
-        if (db.getSetting('offline_no_background_network', 'false') === 'true') return;
+        if (localDb.getSetting('offline_no_background_network', 'false') === 'true') return;
         for (const it of items || []) {
           if (it?.id && /^https?:\/\//i.test(it.url || '')) {
             scanner?.captureOfflineSnapshot(it.id, { background: true }).catch(() => {});
@@ -309,29 +361,34 @@ async function ensureInitialized(app) {
         }
       },
     });
-    bridge.start();
+    ctx.bridge = localBridge;
+    localBridge.start();
 
-    scanner = new UrlScanner({
-      db,
-      bridge,
-      app: appRef,
+    const localScanner = new UrlScanner({
+      db: localDb,
+      bridge: localBridge,
+      app: targetApp,
       onDataChange: (scope) => {
         if (appRef) appRef.push('data-changed', { scope, at: Date.now() });
       },
     });
-    scanner.start();
+    ctx.scanner = localScanner;
+    localScanner.start();
 
-    if (appRef) {
-      docking = new DesktopBandController({ db, app: appRef });
-    }
-    chromeMemory = new ChromeMemoryMonitor();
+    const localDocking = targetApp ? new DesktopBandController({ db: localDb, app: targetApp }) : null;
+    ctx.docking = localDocking;
+
+    const localChromeMemory = new ChromeMemoryMonitor();
+    ctx.chromeMemory = localChromeMemory;
+    ctx.tokenFilePath = localTokenFilePath;
+    ctx.resolvedDataDir = cleanDataDir;
 
     // Configure System Tray + Hide-on-Close so Chrome bridge stays alive in tray.
-    if (appRef) {
+    if (targetApp) {
       try {
         const resDir = paths?.resources;
         const trayIcon = resDir ? `${resDir.replace(/\\/g, '/')}/tray-icon.png` : undefined;
-        await appRef.tray.set({
+        await targetApp.tray.set({
           icon: trayIcon,
           tooltip: 'Chrome-Band — Tab & Bookmark Band',
           primaryAction: true,
@@ -347,17 +404,31 @@ async function ensureInitialized(app) {
             { id: 'quit', label: 'Quit Chrome-Band' },
           ],
         });
-        if (db.getSetting('hide_on_close', 'true') === 'true') {
-          await appRef.setHideOnClose(true);
+        if (localDb.getSetting('hide_on_close', 'true') === 'true') {
+          await targetApp.setHideOnClose(true);
         }
-        docking?.applySavedModeOnStartup();
+        localDocking?.applySavedModeOnStartup();
       } catch {
         // Tray optional on restricted environments
       }
     }
-  })();
+  },
+  publish(ctx) {
+    db = ctx.db;
+    bridge = ctx.bridge;
+    scanner = ctx.scanner;
+    soundLibrary = ctx.soundLibrary;
+    docking = ctx.docking;
+    chromeMemory = ctx.chromeMemory;
+    tokenFilePath = ctx.tokenFilePath;
+    resolvedDataDir = ctx.resolvedDataDir;
+  },
+  cleanup: cleanupInitContext,
+});
 
-  return initPromise;
+async function ensureInitialized(app) {
+  if (app) appRef = app;
+  return backendInitializer.ensure(app);
 }
 
 function parseJsonArraySetting(raw) {
@@ -434,7 +505,10 @@ async function getFullState() {
             appBarSupported: false,
           },
     },
+    dataDir: resolvedDataDir,
     dbPath: db.dbPath,
+    lastCheckpointStatus: db.getLastCheckpointStatus(),
+    hasLegacyBookmarkArchive: db.hasLegacyUnassignedArchive(),
     soundsDir: soundLibrary?.dir || '',
     customSounds,
     staleTabCount,
@@ -1059,12 +1133,76 @@ export const api = {
     return bridge.confirmProfileReplacement(profileId, { forceDiscardPending });
   },
 
-  async confirmLargeBookmarkRemoval({ approvalToken = null } = {}, app) {
+  // v4 M03: Strict bookmark quarantine approval — requires exact displayed token,
+  // never substitutes stored token, and reports disconnected / changed-set / rejected truthfully.
+  async confirmLargeBookmarkRemoval({ approvalToken = '' } = {}, app) {
     await ensureInitialized(app);
+    const token = String(approvalToken || '').trim();
+    if (!token) {
+      return { ok: false, rejected: true, reason: 'Missing bookmark deletion approval token' };
+    }
     const q = parseJsonObjectSetting(db.getSetting('bookmark_quarantine_json', ''));
-    const token = approvalToken || q?.deletionHash || null;
-    if (!token) throw new Error('No quarantined bookmark deletion set to confirm');
-    return bridge.syncBookmarksFull({ approvalToken: token });
+    if (!q?.deletionHash) {
+      return { ok: false, rejected: true, reason: 'No quarantined bookmark deletion set to confirm' };
+    }
+    if (token !== q.deletionHash) {
+      return {
+        ok: false,
+        quarantined: true,
+        reason: 'Pending bookmark deletion set changed — please review the updated count',
+        quarantine: q,
+      };
+    }
+    if (!bridge.isConnected()) {
+      return {
+        ok: false,
+        disconnected: true,
+        reason: 'Chrome extension is disconnected — reconnect Chrome and try again',
+      };
+    }
+    const res = await bridge.syncBookmarksFull({ approvalToken: token });
+    if (!res) {
+      return {
+        ok: false,
+        disconnected: !bridge.isConnected(),
+        reason: 'Bookmark sync did not complete (Chrome extension may be disconnected)',
+      };
+    }
+    if (res.quarantined) {
+      return {
+        ok: false,
+        quarantined: true,
+        reason: 'Pending bookmark deletion set changed during sync — review updated count',
+        quarantine: res.quarantine || parseJsonObjectSetting(db.getSetting('bookmark_quarantine_json', '')),
+      };
+    }
+    if (res.rejected) {
+      return {
+        ok: false,
+        rejected: true,
+        reason: res.reason || 'Chrome bookmark tree was rejected by integrity checks',
+      };
+    }
+    app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+    return { ok: true, result: res };
+  },
+
+  // v4 C02: Explicit user confirmation to associate a reviewed uncertain create with a Chrome ID.
+  async confirmUncertainCreateAssociation({ id, chromeBookmarkId, reason = 'Confirmed by user in Settings' }, app) {
+    await ensureInitialized(app);
+    const res = db.confirmUncertainCreateAssociation(Number(id), String(chromeBookmarkId || ''), { reason });
+    app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+    return { ...res, counts: db.countSyncOps() };
+  },
+
+  // v4 H01: Explicit user action to claim quarantined legacy ownerless bookmark mirror into current profile.
+  async claimLegacyBookmarkArchive({ profileId = '' } = {}, app) {
+    await ensureInitialized(app);
+    const targetProfile = String(profileId || db.getSetting('chrome_profile_id', '')).trim();
+    if (!targetProfile) throw new Error('No paired Chrome profile to claim legacy bookmarks into');
+    const res = db.claimLegacyBookmarkArchive(targetProfile);
+    app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+    return res;
   },
 
   async listSyncQueue(_params, app) {
@@ -1110,7 +1248,12 @@ export const api = {
   async updatePrivacySettings({ offlineNoBackgroundNetwork, thirdPartyFaviconLookup, backgroundHealthAudit }, app) {
     await ensureInitialized(app);
     if (offlineNoBackgroundNetwork !== undefined) {
-      db.setSetting('offline_no_background_network', offlineNoBackgroundNetwork ? 'true' : 'false');
+      const nextOffline = !!offlineNoBackgroundNetwork;
+      db.setSetting('offline_no_background_network', nextOffline ? 'true' : 'false');
+      // v4 H02: Immediately abort in-flight background scanner/health requests when switching offline.
+      if (nextOffline) {
+        scanner?.abortBackgroundWork();
+      }
     }
     if (thirdPartyFaviconLookup !== undefined) {
       db.setSetting('third_party_favicon_lookup', thirdPartyFaviconLookup ? 'true' : 'false');
@@ -1822,6 +1965,7 @@ export const api = {
       embeddings: rows.map((r) => ({
         itemId: r.item_id,
         textHash: r.text_hash || '',
+        urlRevision: Number(r.url_revision || 1),
         vectorB64: bytesToBase64(r.vector),
         updatedAt: r.updated_at,
       })),
@@ -1837,6 +1981,7 @@ export const api = {
         itemId: String(e.itemId),
         model: String(model),
         textHash: String(e.textHash || ''),
+        urlRevision: e.urlRevision !== undefined && e.urlRevision !== null ? Number(e.urlRevision) : null,
         vectorBytes: base64ToBytes(e.vectorB64),
       }));
     const saved = db.upsertEmbeddingsBatch(prepared);

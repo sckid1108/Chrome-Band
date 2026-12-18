@@ -38,6 +38,10 @@ const { SemanticEngine } = await import('file:///' + path.join(frontendDir, 'sem
 const { isScannerEntryBroken, renderScannerView, renderInboxTreeView, formatMemoryGb, classifyChromeRamLevel, renderChromeRamCard } = await import(
   'file:///' + path.join(frontendDir, 'ui.js').replaceAll('\\', '/')
 );
+const { installZoomLock, ZOOM_POLICIES, isZoomShortcutEvent } = await import(
+  'file:///' + path.join(frontendDir, 'zoom-lock.js').replaceAll('\\', '/')
+);
+import { spawnSync } from 'node:child_process';
 
 function attachTestProfile(bridge, profileId = 'prof_test') {
   const ws = { sendText() {}, close() {} };
@@ -375,7 +379,8 @@ await test('R04: concurrent flushes serialize, timeout preserves queue, uncertai
   assert.equal(remainingAfterTimeout.length, 1);
   assert.equal(remainingAfterTimeout[0].status, 'uncertain');
 
-  // 2. Delayed success reconciliation: Chrome already created it, so next flush binds ID without creating a 2nd copy!
+  // 2. Delayed success reconciliation (v4 C02): NEVER speculatively auto-bind node 777 without affirmative proof;
+  //    instead move op to 'review' with candidateMatches, issue ZERO duplicate creates, and bind only after explicit confirmation!
   let createAttempts = 0;
   bridge.callExtension = async (action) => {
     if (action === 'bookmarks.getTree') {
@@ -383,6 +388,7 @@ await test('R04: concurrent flushes serialize, timeout preserves queue, uncertai
         id: '0',
         children: [{
           id: '1',
+          parentId: '0',
           title: 'Bookmarks Bar',
           children: [{ id: '777', parentId: '1', title: 'Retry Me', url: 'https://example.org/retry' }],
         }],
@@ -395,9 +401,16 @@ await test('R04: concurrent flushes serialize, timeout preserves queue, uncertai
     return { ok: true };
   };
 
-  // Fire two simultaneous flushes — serialization ensures zero duplicate calls!
+  // Fire two simultaneous flushes — serialization ensures zero duplicate calls and zero speculative binding!
   await Promise.all([bridge.flushBookmarkSyncQueue(), bridge.flushBookmarkSyncQueue()]);
-  assert.equal(createAttempts, 0, 'Uncertain create should bind existing node 777 without duplicating');
+  assert.equal(createAttempts, 0, 'Uncertain create must never issue a duplicate create');
+  assert.equal(db.getItem(item.id).chrome_bookmark_id, null, 'v4 C02: must NOT speculatively bind 777 without explicit confirmation');
+  const reviewList = db.listSyncOps({ includeFailed: true });
+  assert.equal(reviewList.length, 1);
+  assert.equal(reviewList[0].status, 'review');
+  assert.deepEqual(reviewList[0].payload.candidateMatches.map((c) => c.id), ['777']);
+  // Explicit user confirmation binds original local item cleanly!
+  db.confirmUncertainCreateAssociation(reviewList[0].id, '777');
   assert.equal(db.getItem(item.id).chrome_bookmark_id, '777');
   assert.equal(db.listSyncOps({ includeFailed: true }).length, 0);
 
@@ -878,12 +891,12 @@ await test('H02: reconciles uncertain create before tree import with single iden
   };
   await bridge.syncBookmarksFull();
 
-  // Reconciled immediately to node '10' on original local identity with ZERO duplicates!
-  const itemsAfterFirst = db.listItems({ space: 'bookmark' });
-  assert.equal(itemsAfterFirst.length, 1);
-  assert.equal(itemsAfterFirst[0].id, created.id);
-  assert.equal(itemsAfterFirst[0].chrome_bookmark_id, '10');
-  assert.equal(db.listSyncOps({ includeFailed: true }).length, 0);
+  // v4 C02: Timed-out create moves to 'review' with candidate '10' without speculative auto-binding or duplicate creates!
+  const reviewOpsFirst = db.listSyncOps({ includeFailed: true });
+  assert.equal(reviewOpsFirst.length, 1);
+  assert.equal(reviewOpsFirst[0].status, 'review');
+  assert.equal(db.getItem(created.id).chrome_bookmark_id, null);
+  assert.deepEqual(reviewOpsFirst[0].payload.candidateMatches.map((c) => c.id), ['10']);
   // Single tree read (no redundant bookmarks.getTree!)
   assert.equal(calls.filter((c) => c === 'bookmarks.getTree').length, 1);
 
@@ -896,7 +909,11 @@ await test('H02: reconciles uncertain create before tree import with single iden
   };
   await bridge.flushBookmarkSyncQueue();
   assert.equal(calls.filter((c) => c === 'bookmarks.create').length, 0);
-  assert.equal(db.listItems({ space: 'bookmark' }).length, 1);
+
+  // Explicit user confirmation associates '10' cleanly to original local ID!
+  db.confirmUncertainCreateAssociation(reviewOpsFirst[0].id, '10');
+  assert.equal(db.getItem(created.id).chrome_bookmark_id, '10');
+  assert.equal(db.listSyncOps({ includeFailed: true }).length, 0);
 
   // Appendix A probe: retryFailedSyncOps MUST NOT reset 'uncertain' ops back to 'pending'!
   db.enqueueSyncOp('bookmarks.create', { url, title: 'u' }, { status: 'uncertain', entityType: 'item', localId: 'loc_u' });
@@ -1522,7 +1539,7 @@ await test('v3 C01: lost-reply folder delete never issues removeTree for same-na
     db.close();
   }
 
-  // 3. Positive create ack for an EMPTY folder still performs compensating removeTree cleanly!
+  // 3. Positive create ack for an EMPTY folder performs empty-folder-only bookmarks.remove (NEVER bookmarks.removeTree — v4 C01)!
   {
     const db = new ChromeBandDB(':memory:');
     const bridge = new ExtensionBridge({ db });
@@ -1537,11 +1554,12 @@ await test('v3 C01: lost-reply folder delete never issues removeTree for same-na
         return { id: '601' };
       }
       if (op === 'bookmarks.getSubTree') return [{ id: '601', title: 'EmptyTemp', children: [] }];
-      if (op === 'bookmarks.removeTree') return { removed: true };
+      if (op === 'bookmarks.remove') return { removed: true };
       return [{ id: '0', children: [{ id: '1', parentId: '0', title: 'Bar', children: [] }] }];
     };
     await bridge.flushBookmarkSyncQueue();
-    assert.equal(calls.some(([op, p]) => op === 'bookmarks.removeTree' && p?.id === '601'), true);
+    assert.equal(calls.some(([op]) => op === 'bookmarks.removeTree'), false, 'v4 C01: compensating delete must NEVER call bookmarks.removeTree');
+    assert.equal(calls.some(([op, p]) => op === 'bookmarks.remove' && p?.id === '601'), true);
     db.close();
   }
 });
@@ -2133,6 +2151,777 @@ await test('Portable isolation: rejects Windows AppData fallback, anchors to exe
   const buildPs1 = fs.readFileSync(path.join(repoRoot, 'scripts', 'build.ps1'), 'utf8');
   assert.ok(buildPs1.includes("Name = 'launcher.exe'"), 'scripts/build.ps1 must publish launcher.exe for TinyJS portable mode');
   assert.ok(buildPs1.includes("'.portable'"), 'scripts/build.ps1 must ensure data/.portable exists for TinyJS portable mode');
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Review v4 Regression Suite (C01-C02, H01-H04, M01-M04, L01)
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ── v4 C01: Compensating Folder Deletion Uses Empty-Folder-Only Remove ───────
+await test('v4 C01: compensating folder delete never calls removeTree on timeout, null/incomplete subtree, non-empty subtree, or remove failure', async () => {
+  const scenarios = [
+    { name: 'getSubTree timeout', subTreeFn: async () => { throw new Error('timeout'); } },
+    { name: 'getSubTree null', subTreeFn: async () => null },
+    { name: 'getSubTree empty array', subTreeFn: async () => [] },
+    { name: 'getSubTree incomplete node without children array', subTreeFn: async () => [{ id: '31', title: 'Temp' }] },
+    { name: 'getSubTree non-empty folder', subTreeFn: async () => [{ id: '31', title: 'Temp', children: [{ id: '32', parentId: '31', title: 'Child', url: 'https://example.org/' }] }] },
+  ];
+
+  for (const sc of scenarios) {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'B');
+    const local = db.createBookmarkFolderAtomic({ name: 'Temp', enqueue: true });
+    const calls = [];
+    bridge.callExtension = async (op, p) => {
+      calls.push([op, p]);
+      if (op === 'bookmarks.create') {
+        db.deleteFolderAtomicWithSync(local.id);
+        return { id: '31' };
+      }
+      if (op === 'bookmarks.getSubTree') return sc.subTreeFn();
+      return {};
+    };
+    await bridge.flushBookmarkSyncQueue();
+    assert.equal(calls.some(([op]) => op === 'bookmarks.removeTree'), false, `${sc.name}: must NEVER call bookmarks.removeTree`);
+    assert.equal(calls.some(([op]) => op === 'bookmarks.remove'), false, `${sc.name}: must NOT call bookmarks.remove without verified empty subtree`);
+    const ops = db.listSyncOps({ includeFailed: true });
+    assert.equal(ops.length, 1, `${sc.name}: compensating op must remain in review`);
+    assert.equal(ops[0].status, 'review', `${sc.name}: status must be review`);
+    db.close();
+  }
+
+  // Verified empty folder -> dispatches bookmarks.remove; if Chrome rejects (e.g. concurrent child added), moves to review & NEVER escalates to removeTree!
+  {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'B');
+    const local = db.createBookmarkFolderAtomic({ name: 'RaceDir', enqueue: true });
+    const calls = [];
+    bridge.callExtension = async (op, p) => {
+      calls.push([op, p]);
+      if (op === 'bookmarks.create') {
+        db.deleteFolderAtomicWithSync(local.id);
+        return { id: '41' };
+      }
+      if (op === 'bookmarks.getSubTree') return [{ id: '41', title: 'RaceDir', children: [] }];
+      if (op === 'bookmarks.remove') throw new Error("Can't remove non-empty folder");
+      return {};
+    };
+    await bridge.flushBookmarkSyncQueue();
+    assert.equal(calls.some(([op]) => op === 'bookmarks.removeTree'), false, 'Must NEVER escalate failed bookmarks.remove to removeTree');
+    assert.equal(calls.filter(([op]) => op === 'bookmarks.remove').length, 1);
+    assert.equal(db.listSyncOps({ includeFailed: true })[0].status, 'review');
+    db.close();
+  }
+
+  // Legacy persisted compensating bookmarks.removeTree op is downgraded to bookmarks.remove!
+  {
+    const db = new ChromeBandDB(':memory:');
+    const bridge = new ExtensionBridge({ db });
+    attachTestProfile(bridge, 'B');
+    db.enqueueSyncOp('bookmarks.removeTree', { id: '51', compensating: true, checkEmptyFolder: true }, { entityType: 'folder', localId: 'fld_old', ownerProfileId: 'B' });
+    db._quarantineLegacyAndInterruptedSyncOps();
+    const ops = db.listSyncOps({ includeFailed: true });
+    assert.equal(ops[0].op, 'bookmarks.remove', 'Migration must downgrade compensating removeTree to bookmarks.remove');
+    db.close();
+  }
+});
+
+// ── v4 C02: Uncertain Creates NEVER Speculatively Bind Permanent Chrome IDs ──
+await test('v4 C02: uncertain create never binds pre-existing same-name Chrome folder 88, so later delete/rename/move never touches 88', async () => {
+  const url = 'https://example.org/';
+  const tree = [{
+    id: '0',
+    children: [{
+      id: '1',
+      parentId: '0',
+      title: 'Bar',
+      children: [{
+        id: '88',
+        parentId: '1',
+        title: 'Work',
+        children: [{ id: '89', parentId: '88', url, title: 'original' }],
+      }],
+    }],
+  }];
+
+  const db = new ChromeBandDB(':memory:');
+  const bridge = new ExtensionBridge({ db });
+  attachTestProfile(bridge, 'B');
+  const local = db.createBookmarkFolderAtomic({ name: 'Work', enqueue: true });
+
+  const calls = [];
+  bridge.callExtension = async (op, p) => {
+    calls.push([op, p]);
+    if (op === 'bookmarks.create') throw new Error('timeout');
+    if (op === 'bookmarks.getTree') return tree;
+    return {};
+  };
+
+  await bridge.flushBookmarkSyncQueue();
+  await bridge.flushBookmarkSyncQueue();
+
+  assert.equal(db.getFolder(local.id)?.chrome_bookmark_id, null, 'Local folder must remain unbound (null) after uncertain create');
+  const reviewOp = db.listSyncOps({ includeFailed: true })[0];
+  assert.equal(reviewOp.status, 'review');
+  assert.deepEqual(reviewOp.payload.candidateMatches.map((c) => c.id), ['88']);
+
+  // Deleting local folder afterwards MUST NOT send remove or removeTree for Chrome folder 88!
+  db.deleteFolderAtomicWithSync(local.id);
+  await bridge.flushBookmarkSyncQueue();
+  assert.equal(calls.some(([op, p]) => (op === 'bookmarks.remove' || op === 'bookmarks.removeTree') && p?.id === '88'), false, 'MUST NEVER delete Chrome folder 88!');
+  db.close();
+});
+
+// ── v4 H01: Legacy Ownerless Mirrored Bookmarks Isolated From New Profile B ──
+await test('v4 H01: first pairing isolates legacy ownerless mirrored bookmarks (colliding ID 89) from profile B and allows explicit claim by profile A', async () => {
+  const url = 'https://example.org/';
+  const treeB = [{
+    id: '0',
+    children: [{
+      id: '1',
+      parentId: '0',
+      title: 'Bar',
+      children: [{
+        id: '88',
+        parentId: '1',
+        title: 'Work',
+        children: [{ id: '89', parentId: '88', url, title: 'original' }],
+      }],
+    }],
+  }];
+
+  const db = new ChromeBandDB(':memory:');
+  const oldItem = db.createBookmarkItemAtomic({
+    url: 'https://other.example/',
+    title: 'private',
+    chromeBookmarkId: '89',
+    note: 'A note',
+  });
+  db.setItemTags(oldItem.id, ['secret-a']);
+  db.saveSnapshot(oldItem.id, { contentHash: 'ha', extractedText: 'Profile A private snapshot' });
+  const localOnly = db.createBookmarkItemAtomic({ url: 'https://local-only.example/', title: 'Local Only', enqueue: true });
+
+  // First pairing with Profile B isolates legacy remote-ID item 89 under __legacy_unassigned__!
+  const bridge = new ExtensionBridge({ db });
+  attachTestProfile(bridge, 'B');
+  db.syncChromeBookmarkTree(treeB, { ownerProfileId: 'B' });
+
+  // Profile A's item is NOT live under Profile B and its metadata did NOT leak onto B's ID 89!
+  assert.equal(db.getItem(oldItem.id), null, 'Legacy Profile A item must not remain live under Profile B');
+  const bItem89 = db.getItemByChromeId('89');
+  assert.ok(bItem89);
+  assert.equal(bItem89.owner_profile_id, 'B');
+  assert.equal(bItem89.title, 'original');
+  assert.equal(bItem89.note, '', 'Profile B must NEVER inherit Profile A note');
+  assert.deepEqual(bItem89.tags, [], 'Profile B must NEVER inherit Profile A tags');
+  assert.equal(db.listSnapshots(bItem89.id, 5, { allRevisions: true }).length, 0);
+
+  // Genuinely local-only item WAS adopted by Profile B!
+  assert.equal(db.getItem(localOnly.id)?.owner_profile_id, 'B');
+
+  // Legacy archive exists and can be explicitly claimed into Profile A with full metadata preserved!
+  assert.equal(db.hasLegacyUnassignedArchive().exists, true);
+  assert.equal(db.hasLegacyUnassignedArchive().items, 1);
+  const claimed = db.claimLegacyBookmarkArchive('A');
+  assert.equal(claimed.claimed, true);
+  assert.equal(db.hasLegacyUnassignedArchive().exists, false);
+
+  // Switching to Profile A restores Profile A's original item, note, tag, and snapshot!
+  bridge.confirmProfileReplacement('A', { forceDiscardPending: true });
+  attachTestProfile(bridge, 'A');
+  const restoredA = db.getItem(oldItem.id);
+  assert.ok(restoredA);
+  assert.equal(restoredA.note, 'A note');
+  assert.deepEqual(restoredA.tags.map((t) => t.name), ['secret-a']);
+  assert.equal(db.listSnapshots(restoredA.id, 5, { allRevisions: true }).length, 1);
+  db.close();
+});
+
+// ── v4 H02: Mid-Batch Offline Toggle & Background Abort ──────────────────────
+await test('v4 H02: offline toggle mid-batch halts watch queue (single & multi-host), halts health HEAD->GET fallback, and aborts background work without spurious errors', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Same-host 6 due watches: toggle offline during first fetch -> 1 total start, 5 due untouched, zero errors!
+    {
+      const db = new ChromeBandDB(':memory:');
+      const s = new UrlScanner({ db });
+      const ids = [];
+      for (let i = 0; i < 6; i++) {
+        const id = db.stashTab({ url: `https://example.org/${i}` }).item.id;
+        db.upsertWatchConfig(id, { enabled: true, fetchMode: 'html' });
+        ids.push(id);
+      }
+      let hits = 0;
+      globalThis.fetch = async () => {
+        hits++;
+        db.setSetting('offline_no_background_network', 'true');
+        return new Response('<article>Article for a new website with a few more words.</article>');
+      };
+      const res = await s.scanDueWatches();
+      assert.equal(hits, 1, 'Same-host batch must start only 1 request when offline enabled during first call');
+      assert.equal(res.skippedOffline, true);
+      const dueAfter = db.listDueWatches(Date.now(), 20);
+      assert.equal(dueAfter.length, 5, 'Exactly 5 skipped watches must remain due');
+      for (const d of dueAfter) {
+        assert.equal(d.last_checked_at, null, 'Skipped watch due clock must not advance');
+        assert.notEqual(d.watch_status, 'error', 'Skipped watch must not be marked error');
+      }
+      db.close();
+    }
+
+    // 2. Multi-host 6 due watches: zero requests started AFTER offline toggle!
+    {
+      const db = new ChromeBandDB(':memory:');
+      const s = new UrlScanner({ db });
+      for (let i = 0; i < 6; i++) {
+        const id = db.stashTab({ url: `https://host-${i}.example/page` }).item.id;
+        db.upsertWatchConfig(id, { enabled: true, fetchMode: 'html' });
+      }
+      let toggled = false;
+      let startsAfterToggle = 0;
+      globalThis.fetch = async () => {
+        if (toggled) startsAfterToggle++;
+        toggled = true;
+        db.setSetting('offline_no_background_network', 'true');
+        return new Response('<article>Multi-host article text with sufficient words.</article>');
+      };
+      await s.scanDueWatches();
+      assert.equal(startsAfterToggle, 0, 'Multi-host batch must start ZERO requests after offline toggle');
+      db.close();
+    }
+
+    // 3. Health audit batch: offline toggle on HEAD 405 must stop GET fallback AND remaining items!
+    {
+      const db = new ChromeBandDB(':memory:');
+      const s = new UrlScanner({ db });
+      for (let i = 0; i < 4; i++) {
+        db.stashTab({ url: `https://health-${i}.example/` });
+      }
+      let healthHits = 0;
+      globalThis.fetch = async () => {
+        healthHits++;
+        db.setSetting('offline_no_background_network', 'true');
+        return new Response('', { status: 405, statusText: 'Method Not Allowed' });
+      };
+      const hRes = await s.runHealthAuditBatch(4, { background: true });
+      assert.equal(healthHits, 1, 'Must stop before GET retry and remaining health items after offline toggle');
+      assert.equal(hRes.skippedOffline, true);
+      db.close();
+    }
+
+    // 4. abortBackgroundWork() cancels an in-flight background scan cleanly without error status!
+    {
+      const db = new ChromeBandDB(':memory:');
+      const s = new UrlScanner({ db });
+      const id = db.stashTab({ url: 'https://slow.example/article' }).item.id;
+      db.upsertWatchConfig(id, { enabled: true, fetchMode: 'html' });
+      globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+      const p = s.scanItem(id, { background: true });
+      db.setSetting('offline_no_background_network', 'true');
+      s.abortBackgroundWork();
+      const res = await p;
+      assert.equal(res.skippedOffline, true);
+      assert.equal(db.getWatchConfig(id).last_checked_at, null);
+      assert.notEqual(db.getItem(id).watch_status, 'error');
+      db.close();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ── v4 H03: Exception-Safe Transaction Entry, Nesting Depth & Contention ─────
+await test('v4 H03: failed BEGIN/SAVEPOINT preserves _txDepth=0, checkpoints once on outer commit, surfaces checkpoint failure without throwing, and handles real two-connection contention', async () => {
+  // 1. Failed BEGIN IMMEDIATE leaves _txDepth === 0 and next outer tx checkpoints once
+  {
+    const db = new ChromeBandDB(':memory:');
+    const origExec = db.db.exec.bind(db.db);
+    db.db.exec = (sql) => {
+      if (sql.startsWith('BEGIN')) throw new Error('database is locked (busy)');
+      return origExec(sql);
+    };
+    assert.throws(() => db._tx(() => db.setSetting('a', 'b')), /busy/);
+    assert.equal(db._txDepth, 0, '_txDepth must return to 0 after failed BEGIN');
+    db.db.exec = origExec;
+
+    let checkpoints = 0;
+    db.checkpointWal = () => { checkpoints++; return { ok: true, busy: 0 }; };
+    db._tx(() => db.setSetting('x', 'y'));
+    assert.equal(db._txDepth, 0);
+    assert.equal(checkpoints, 1, 'Next outer write must trigger exactly 1 checkpoint');
+    assert.equal(db.getSetting('x'), 'y');
+    db.close();
+  }
+
+  // 2. Failed SAVEPOINT inside outer tx rolls back outer cleanly and restores _txDepth === 0
+  {
+    const db = new ChromeBandDB(':memory:');
+    const origExec = db.db.exec.bind(db.db);
+    db.db.exec = (sql) => {
+      if (sql.startsWith('SAVEPOINT')) throw new Error('savepoint failed');
+      return origExec(sql);
+    };
+    let checkpoints = 0;
+    db.checkpointWal = () => { checkpoints++; return { ok: true, busy: 0 }; };
+    assert.throws(() => {
+      db._tx(() => {
+        db._run("INSERT OR REPLACE INTO settings (key, value) VALUES ('k_fail', 'v1')");
+        db._tx(() => {});
+      });
+    }, /savepoint failed/);
+    assert.equal(db._txDepth, 0);
+    assert.equal(checkpoints, 0, 'Rolled-back outer tx must not checkpoint');
+    assert.equal(db.getSetting('k_fail', ''), '', 'Outer tx write must be rolled back');
+    db.db.exec = origExec;
+    db._tx(() => db.setSetting('k_ok', 'v2'));
+    assert.equal(db._txDepth, 0);
+    assert.equal(checkpoints, 1);
+    db.close();
+  }
+
+  // 3. Checkpoint failure is surfaced via getLastCheckpointStatus() without throwing after committed write
+  {
+    const db = new ChromeBandDB(':memory:');
+    db.checkpointWal = () => { throw new Error('SQLITE_BUSY on checkpoint'); };
+    db._tx(() => db.setSetting('committed_key', 'committed_val'));
+    assert.equal(db.getSetting('committed_key'), 'committed_val');
+    assert.equal(db.getLastCheckpointStatus().ok, false);
+    assert.match(db.getLastCheckpointStatus().error, /SQLITE_BUSY/);
+    db.close();
+  }
+
+  // 4. Two real SQLite connections contending on a disposable on-disk database
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chromeband-h03-'));
+    const dbPath = path.join(tmpDir, 'contend.sqlite');
+    let db1 = null;
+    let db2 = null;
+    let db3 = null;
+    try {
+      db1 = new ChromeBandDB(dbPath);
+      db2 = new ChromeBandDB(dbPath);
+      db1.db.exec('PRAGMA busy_timeout = 10;');
+      db2.db.exec('PRAGMA busy_timeout = 10;');
+
+      // Connection 1 holds a write transaction -> Connection 2 BEGIN IMMEDIATE fails with busy
+      db1.db.exec('BEGIN IMMEDIATE;');
+      assert.throws(() => db2._tx(() => db2.setSetting('c2', 'val')), /locked|busy/i);
+      assert.equal(db2._txDepth, 0, 'Contended connection must keep _txDepth === 0');
+      db1.db.exec('COMMIT;');
+
+      // Now Connection 2 retries and succeeds cleanly!
+      db2._tx(() => db2.setSetting('c2', 'val_after_retry'));
+      assert.equal(db2._txDepth, 0);
+      db1.close(); db1 = null;
+      db2.close(); db2 = null;
+
+      // Reopen and verify WAL & committed value intact
+      db3 = new ChromeBandDB(dbPath);
+      assert.equal(db3.getSetting('c2'), 'val_after_retry');
+      db3.close(); db3 = null;
+    } finally {
+      try { db1?.close(); } catch {}
+      try { db2?.close(); } catch {}
+      try { db3?.close(); } catch {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
+// ── v4 H04: Single Canonical Packaged Portable Root ──────────────────────────
+await test('v4 H04: refuses packaged AppData & UNC paths, resolves relative appPathsData against exeDir (not cwd), and normalizes dot segments', async () => {
+  // 1. Packaged exe inside AppData + cwd inside AppData MUST throw explicit refusal!
+  assert.throws(
+    () => resolveSelfContainedDataDir({
+      appPathsData: 'C:/Users/Test/AppData/Local/cache',
+      exePath: 'C:/Users/Test/AppData/Local/Tools/chrome-band.exe',
+      cwd: 'C:/Users/Test/AppData/Local/Tools',
+    }),
+    /refused|disallowed/i
+  );
+
+  // 2. Relative appPathsData ('./data') resolves against packaged exeDir, NEVER arbitrary cwd!
+  assert.equal(
+    resolveSelfContainedDataDir({
+      appPathsData: './data',
+      exePath: 'D:/Band/chrome-band.exe',
+      cwd: 'C:/Other',
+    }),
+    'D:/Band/data'
+  );
+
+  // 3. Two different shortcut working directories yield the exact same absolute data root!
+  const a = resolveSelfContainedDataDir({ appPathsData: './data', exePath: 'D:/Band/chrome-band.exe', cwd: 'C:/ShortcutA' });
+  const b = resolveSelfContainedDataDir({ appPathsData: './data', exePath: 'D:/Band/chrome-band.exe', cwd: 'E:/ShortcutB' });
+  assert.equal(a, 'D:/Band/data');
+  assert.equal(b, 'D:/Band/data');
+
+  // 4. UNC packaged exePath refused; UNC appPathsData ignored in favor of packaged exeDir/data
+  assert.throws(
+    () => resolveSelfContainedDataDir({ exePath: '\\\\fileserver\\share\\chrome-band.exe', cwd: 'C:/Temp' }),
+    /refused|disallowed/i
+  );
+  assert.equal(
+    resolveSelfContainedDataDir({
+      appPathsData: '\\\\fileserver\\share\\data',
+      exePath: 'D:/Band/chrome-band.exe',
+      cwd: 'C:/Temp',
+    }),
+    'D:/Band/data'
+  );
+
+  // 5. Dot-segment escape ('../outside/data') is rejected; in-root normalization ('D:/Band/sub/../data') works
+  assert.equal(
+    resolveSelfContainedDataDir({
+      appPathsData: '../outside/data',
+      exePath: 'D:/Band/chrome-band.exe',
+      cwd: 'C:/Temp',
+    }),
+    'D:/Band/data'
+  );
+  assert.equal(
+    resolveSelfContainedDataDir({
+      appPathsData: 'D:/Band/sub/../data',
+      exePath: 'D:/Band/chrome-band.exe',
+    }),
+    'D:/Band/data'
+  );
+
+  // 6. Explicit CHROME_BAND_DATA_DIR override still works intentionally
+  assert.equal(
+    resolveSelfContainedDataDir({
+      envDataDir: 'C:/Users/Test/AppData/Local/ExplicitOverride',
+      exePath: 'D:/Band/chrome-band.exe',
+    }),
+    'C:/Users/Test/AppData/Local/ExplicitOverride'
+  );
+});
+
+// ── v4 M01: Revision-Scoped Semantic Excerpt & Stale Vector Rejection ────────
+await test('v4 M01: semantic indexing excludes prior-revision snapshots after local or Chrome URL edit, invalidates old vectors, and rejects stale writes', async () => {
+  const db = new ChromeBandDB(':memory:');
+  const id = db.stashTab({ url: 'https://example.org/old', title: 'old' }).item.id;
+  db.saveSnapshot(id, { contentHash: 'x1', extractedText: 'OLD ARCHIVE' });
+  db.upsertEmbeddingsBatch([{ itemId: id, textHash: 'h1', urlRevision: 1, vectorBytes: new Uint8Array([1, 2, 3, 4]) }]);
+  assert.equal(db.listEmbeddings().length, 1);
+
+  // Local URL change -> revision 2, empty current excerpt, old vector invalidated, historical snapshot still accessible
+  db.updateItem(id, { url: 'https://other.example/new' });
+  assert.equal(db.getItem(id).url_revision, 2);
+  assert.equal(db.listSnapshots(id).length, 0);
+  assert.equal(db.listSnapshots(id, 5, { allRevisions: true }).length, 1);
+  assert.equal(db.listItemsForEmbedding()[0].snapshot_excerpt, '', 'Embedding excerpt must be empty for rev 2');
+  assert.equal(db.listEmbeddings().length, 0, 'Stale rev 1 vector must be invalidated on URL change');
+
+  // Late write carrying obsolete urlRevision=1 MUST be rejected!
+  const staleSaved = db.upsertEmbeddingsBatch([{ itemId: id, textHash: 'h1', urlRevision: 1, vectorBytes: new Uint8Array([9, 9, 9, 9]) }]);
+  assert.equal(staleSaved, 0);
+  assert.equal(db.listEmbeddings().length, 0);
+
+  // Second indexing pass with new rev 2 snapshot succeeds and deterministic equal-timestamp ordering picks newest rowid
+  db.saveSnapshot(id, { contentHash: 'x2', extractedText: 'NEW REV2 FIRST' });
+  db.saveSnapshot(id, { contentHash: 'x3', extractedText: 'NEW REV2 LATEST' });
+  assert.equal(db.listItemsForEmbedding()[0].snapshot_excerpt, 'NEW REV2 LATEST');
+  const savedRev2 = db.upsertEmbeddingsBatch([{ itemId: id, textHash: 'h2', urlRevision: 2, vectorBytes: new Uint8Array([5, 6, 7, 8]) }]);
+  assert.equal(savedRev2, 1);
+
+  // Chrome-originated bookmark URL edit also increments url_revision & invalidates stale vector!
+  const bridge = new ExtensionBridge({ db });
+  attachTestProfile(bridge, 'P1');
+  const bmk = db.createBookmarkItemAtomic({ url: 'https://bmk.example/v1', title: 'Bmk', chromeBookmarkId: '500' });
+  db.saveSnapshot(bmk.id, { contentHash: 'b1', extractedText: 'OLD BMK SNAP' });
+  db.upsertEmbeddingsBatch([{ itemId: bmk.id, textHash: 'bh1', urlRevision: 1, vectorBytes: new Uint8Array([1, 1, 1, 1]) }]);
+  db.syncChromeBookmarkTree([{
+    id: '0',
+    children: [{ id: '1', parentId: '0', title: 'Bar', children: [{ id: '500', parentId: '1', title: 'Bmk', url: 'https://bmk.example/v2' }] }],
+  }], { ownerProfileId: 'P1' });
+  const bmkAfter = db.getItem(bmk.id);
+  assert.equal(bmkAfter.url_revision, 2);
+  const embRow = db.listItemsForEmbedding().find((r) => r.id === bmk.id);
+  assert.equal(embRow.snapshot_excerpt, '');
+  assert.equal(db.listEmbeddings().some((e) => e.item_id === bmk.id), false);
+  db.close();
+});
+
+// ── v4 M02: Build Publication Journal Protection & Marker-Before-Activate ────
+await test('v4 M02: build.ps1 refuses publication when unresolved journal exists, blocks activation when .portable marker fails, and preserves user data', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'chromeband-m02-'));
+  const fakeStage = path.join(tmpBase, 'stage');
+  const destDir = path.join(tmpBase, 'dest');
+  try {
+    // Build minimal valid staged dist matching build.ps1's declared resource manifest
+    fs.mkdirSync(path.join(fakeStage, 'resources'), { recursive: true });
+    fs.writeFileSync(path.join(fakeStage, 'chrome-band.exe'), Buffer.alloc(1048576 + 16, 0x41));
+    fs.writeFileSync(path.join(fakeStage, 'launcher.exe'), Buffer.alloc(262144 + 16, 0x42));
+    const reqResources = [
+      'ai/transformers.min.js',
+      'ai/ort/ort-wasm-simd-threaded.asyncify.mjs',
+      'ai/ort/ort-wasm-simd-threaded.asyncify.wasm',
+      'ai/models/Xenova/bge-small-en-v1.5/config.json',
+      'ai/models/Xenova/bge-small-en-v1.5/special_tokens_map.json',
+      'ai/models/Xenova/bge-small-en-v1.5/tokenizer_config.json',
+      'ai/models/Xenova/bge-small-en-v1.5/tokenizer.json',
+      'ai/models/Xenova/bge-small-en-v1.5/onnx/model_quantized.onnx',
+      'ai/models/Xenova/flan-t5-small/config.json',
+      'ai/models/Xenova/flan-t5-small/generation_config.json',
+      'ai/models/Xenova/flan-t5-small/special_tokens_map.json',
+      'ai/models/Xenova/flan-t5-small/spiece.model',
+      'ai/models/Xenova/flan-t5-small/tokenizer_config.json',
+      'ai/models/Xenova/flan-t5-small/tokenizer.json',
+      'ai/models/Xenova/flan-t5-small/onnx/encoder_model_quantized.onnx',
+      'ai/models/Xenova/flan-t5-small/onnx/decoder_model_merged_quantized.onnx',
+    ];
+    for (const rel of reqResources) {
+      const full = path.join(fakeStage, 'resources', rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, 'ok');
+    }
+
+    // Seed pre-existing user data that MUST survive publication untouched
+    fs.mkdirSync(path.join(destDir, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(destDir, 'data', 'user-keep.txt'), 'keep-me');
+
+    const runPublish = () => spawnSync('pwsh', [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass',
+      '-File', path.join(repoRoot, 'scripts', 'build.ps1'),
+      '-Mode', 'release', '-SkipCss',
+      '-StageDistDir', fakeStage,
+      '-OutDir', destDir,
+    ], { encoding: 'utf8' });
+
+    // 1. Clean publish succeeds, writes data/.portable, retires journal, preserves user-keep.txt
+    const okRun = runPublish();
+    assert.equal(okRun.status, 0, `Clean publish failed: ${okRun.stderr || okRun.stdout}`);
+    assert.equal(fs.existsSync(path.join(destDir, 'data', '.portable')), true);
+    assert.equal(fs.existsSync(path.join(destDir, '.swap-journal.json')), false);
+    assert.equal(fs.readFileSync(path.join(destDir, 'data', 'user-keep.txt'), 'utf8'), 'keep-me');
+
+    // 2. Pre-existing unresolved .swap-journal.json -> MUST refuse publication and keep journal intact!
+    const sentinelJournal = JSON.stringify({ status: 'incomplete-rollback', stageId: 'prior123' });
+    fs.writeFileSync(path.join(destDir, '.swap-journal.json'), sentinelJournal);
+    const blockedJournal = runPublish();
+    assert.notEqual(blockedJournal.status, 0, 'Must refuse publication when prior .swap-journal.json exists');
+    assert.equal(fs.readFileSync(path.join(destDir, '.swap-journal.json'), 'utf8'), sentinelJournal, 'Existing journal must remain untouched');
+    fs.unlinkSync(path.join(destDir, '.swap-journal.json'));
+
+    // 3. Denied .portable marker creation (directory collision) -> refuses BEFORE swapping chrome-band.exe!
+    fs.writeFileSync(path.join(fakeStage, 'chrome-band.exe'), Buffer.alloc(1048576 + 16, 0x5A)); // New version 'Z'
+    fs.unlinkSync(path.join(destDir, 'data', '.portable'));
+    fs.mkdirSync(path.join(destDir, 'data', '.portable')); // Directory blocks file marker creation
+    const blockedMarker = runPublish();
+    assert.notEqual(blockedMarker.status, 0, 'Must fail when .portable marker cannot be created');
+    const liveExeFirstByte = fs.readFileSync(path.join(destDir, 'chrome-band.exe'))[0];
+    assert.equal(liveExeFirstByte, 0x41, 'Prior chrome-band.exe must remain untouched when marker creation fails before activation');
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+// ── v4 M03: Truthful Bookmark Quarantine Approval ────────────────────────────
+await test('v4 M03: confirmLargeBookmarkRemoval rejects empty token, reports disconnected/changed-set/rejected truthfully, and UI checks res.ok === true', async () => {
+  const mainSrc = fs.readFileSync(path.join(backendDir, 'main.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(frontendDir, 'app.js'), 'utf8');
+
+  // Verify backend never silently substitutes q.deletionHash when caller supplies empty token
+  assert.equal(mainSrc.includes('approvalToken || q?.deletionHash'), false, 'Backend must never substitute stored deletionHash for empty caller token');
+  assert.ok(mainSrc.includes('disconnected: true'), 'Backend must report disconnected separately');
+  assert.ok(appSrc.includes('if (res?.ok === true)'), 'Frontend must verify res?.ok === true before closing dialog & showing success toast');
+
+  // Exercise all 4 sync outcomes directly through ChromeBandDB + ExtensionBridge
+  const db = new ChromeBandDB(':memory:');
+  const bridge = new ExtensionBridge({ db });
+  const ws = attachTestProfile(bridge, 'P1');
+  const fullTree = [{
+    id: '0',
+    children: [{
+      id: '1',
+      parentId: '0',
+      title: 'Bar',
+      children: Array.from({ length: 12 }, (_, i) => ({ id: String(100 + i), parentId: '1', title: `B${i}`, url: `https://example.org/${i}` })),
+    }],
+  }];
+  db.syncChromeBookmarkTree(fullTree, { ownerProfileId: 'P1' });
+
+  // Trigger quarantine (large removal: 12 -> 2 bookmarks)
+  const smallTree = [{
+    id: '0',
+    children: [{
+      id: '1',
+      parentId: '0',
+      title: 'Bar',
+      children: [
+        { id: '100', parentId: '1', title: 'B0', url: 'https://example.org/0' },
+        { id: '101', parentId: '1', title: 'B1', url: 'https://example.org/1' },
+      ],
+    }],
+  }];
+  bridge.callExtension = async (op) => (op === 'bookmarks.getTree' ? smallTree : {});
+  const q1 = await bridge.syncBookmarksFull();
+  assert.equal(q1.quarantined, true);
+  const hash1 = q1.deletionHash || JSON.parse(db.getSetting('bookmark_quarantine_json')).deletionHash;
+  assert.ok(hash1, 'Quarantine must emit a deletionHash');
+
+  // 1. Disconnected bridge returns null -> not applied
+  bridge._handleWsClose(ws);
+  assert.equal(await bridge.syncBookmarksFull({ approvalToken: hash1 }), null);
+
+  // 2. Reconnect + wrong/changed token -> quarantined (not applied!)
+  attachTestProfile(bridge, 'P1');
+  bridge.callExtension = async (op) => (op === 'bookmarks.getTree' ? smallTree : {});
+  const changedRes = await bridge.syncBookmarksFull({ approvalToken: 'wrong-hash' });
+  assert.equal(changedRes.quarantined, true);
+
+  // 3. Reconnect + malformed tree -> rejected (not applied!)
+  bridge.callExtension = async (op) => (op === 'bookmarks.getTree' ? [{ id: '1' }] : {});
+  const rejRes = await bridge.syncBookmarksFull({ approvalToken: hash1 });
+  assert.equal(rejRes.rejected, true);
+
+  // 4. Reconnect + exact displayed token + valid tree -> applied!
+  bridge.callExtension = async (op) => (op === 'bookmarks.getTree' ? smallTree : {});
+  const okRes = await bridge.syncBookmarksFull({ approvalToken: hash1 });
+  assert.equal(okRes.ok, true);
+  assert.ok(!okRes.quarantined);
+  assert.ok(!okRes.rejected);
+  assert.equal(db.listItems({ space: 'bookmark' }).length, 2);
+  db.close();
+});
+
+// ── v4 M04: Atomic Single-Flight Startup Initialization & Cleanup ────────────
+await test('v4 M04: single-flight initializer shares concurrent calls, cleans up partial handles on failure, and recovers on retry', async () => {
+  // Load createSingleFlightInitializer directly from main.js (pure function, no tjs needed)
+  const mainSrc = fs.readFileSync(path.join(backendDir, 'main.js'), 'utf8');
+  const startIdx = mainSrc.indexOf('export function createSingleFlightInitializer');
+  const endIdx = mainSrc.indexOf('\nfunction isTransientWebViewDisconnect');
+  assert.ok(startIdx >= 0, 'createSingleFlightInitializer must exist in main.js');
+  const fnEnd = endIdx > startIdx ? endIdx : mainSrc.indexOf('\nasync function cleanupInitContext', startIdx);
+  const helperSrc = mainSrc.slice(startIdx, fnEnd);
+  const { createSingleFlightInitializer } = await import('data:text/javascript;base64,' + Buffer.from(helperSrc).toString('base64'));
+
+  // 1. Simultaneous callers share one build; first-open failure cleans up partial handles & retries cleanly!
+  let buildCount = 0;
+  let dbClosed = 0;
+  let bridgeStopped = 0;
+  let published = null;
+
+  const init = createSingleFlightInitializer({
+    async build(ctx) {
+      buildCount++;
+      ctx.db = { close: () => { dbClosed++; } };
+      await new Promise((r) => setTimeout(r, 15));
+      if (buildCount === 1) {
+        ctx.bridge = { stop: async () => { bridgeStopped++; } };
+        throw new Error('Bridge port bind failed');
+      }
+      ctx.bridge = { stop: async () => { bridgeStopped++; } };
+    },
+    publish(ctx) {
+      published = ctx;
+    },
+    async cleanup(ctx) {
+      await ctx.bridge?.stop?.();
+      ctx.db?.close?.();
+    },
+  });
+
+  // Two simultaneous callers during failing startup -> both reject, ONE build ran, BOTH partial handles cleaned, nothing published!
+  const [r1, r2] = await Promise.allSettled([init.ensure(), init.ensure()]);
+  assert.equal(r1.status, 'rejected');
+  assert.equal(r2.status, 'rejected');
+  assert.equal(buildCount, 1);
+  assert.equal(dbClosed, 1, 'Partially opened DB must be closed on bridge startup failure');
+  assert.equal(bridgeStopped, 1, 'Partially started bridge must be stopped on failure');
+  assert.equal(published, null, 'Globals must NOT be published on failed init');
+  assert.equal(init.isReady(), false);
+
+  // Subsequent simultaneous callers retry cleanly and share ONE successful startup!
+  await Promise.all([init.ensure(), init.ensure()]);
+  assert.equal(buildCount, 2);
+  assert.equal(init.isReady(), true);
+  assert.ok(published?.db && published?.bridge);
+
+  // Already-ready fast path does not rebuild
+  await init.ensure();
+  assert.equal(buildCount, 2);
+});
+
+// ── v4 L01: Shared Zoom Lock Policy Across Main & Reader Windows ─────────────
+await test('v4 L01: shared zoom-lock.js applies consistent policy to main & reader windows, preserves normal scroll/nav, surfaces setZoom errors, and eliminates duplication', async () => {
+  const appSrc = fs.readFileSync(path.join(frontendDir, 'app.js'), 'utf8');
+  const readerSrc = fs.readFileSync(path.join(frontendDir, 'reader.js'), 'utf8');
+  const readerHtml = fs.readFileSync(path.join(frontendDir, 'reader.html'), 'utf8');
+
+  assert.equal(appSrc.includes('function lockScreenZoom'), false, 'app.js must not duplicate lockScreenZoom');
+  assert.equal(readerSrc.includes('function lockScreenZoom'), false, 'reader.js must not duplicate lockScreenZoom');
+  assert.ok(appSrc.includes("from './zoom-lock.js'"));
+  assert.ok(readerSrc.includes("from './zoom-lock.js'"));
+  assert.ok(readerHtml.includes('id="fontDecBtn"') && readerHtml.includes('id="fontIncBtn"'), 'Reader must retain A-/A+ text-size controls');
+
+  for (const kind of ['main', 'reader']) {
+    const listeners = new Map();
+    const vvListeners = new Map();
+    const fakeWin = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.set(type, (listeners.get(type) || []).filter((x) => x !== fn));
+      },
+      visualViewport: {
+        scale: 1,
+        addEventListener(type, fn) { vvListeners.set(type, fn); },
+        removeEventListener(type) { vvListeners.delete(type); },
+      },
+    };
+    let zoomCalls = 0;
+    const nativeErrors = [];
+    const handle = installZoomLock({
+      windowKind: kind,
+      targetWindow: fakeWin,
+      nativeWin: {
+        setZoom(z) {
+          zoomCalls++;
+          assert.equal(z, 1);
+          return zoomCalls === 1 ? Promise.reject(new Error('unsupported')) : Promise.resolve();
+        },
+      },
+      onNativeZoomError: (err) => nativeErrors.push(err),
+    });
+
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(nativeErrors.length, 1, `${kind}: native setZoom error must be surfaced once`);
+    assert.equal(handle.policy.lockVisualViewport, true);
+
+    // Ctrl+Wheel prevented; normal wheel NOT prevented
+    const ctrlWheel = { ctrlKey: true, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    const plainWheel = { ctrlKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    listeners.get('wheel')[0](ctrlWheel);
+    listeners.get('wheel')[0](plainWheel);
+    assert.equal(ctrlWheel.defaultPrevented, true);
+    assert.equal(plainWheel.defaultPrevented, false, 'Normal scrolling must remain usable');
+
+    // Ctrl+0 & NumpadAdd prevented; ArrowDown & Tab NOT prevented
+    assert.equal(isZoomShortcutEvent({ ctrlKey: true, key: '0', code: 'Digit0' }), true);
+    assert.equal(isZoomShortcutEvent({ ctrlKey: true, key: '+', code: 'NumpadAdd' }), true);
+    assert.equal(isZoomShortcutEvent({ ctrlKey: false, key: 'ArrowDown', code: 'ArrowDown' }), false);
+
+    // VisualViewport scale drift triggers resetNativeZoom in BOTH main & reader!
+    const beforeVv = zoomCalls;
+    fakeWin.visualViewport.scale = 1.25;
+    vvListeners.get('resize')();
+    assert.equal(zoomCalls, beforeVv + 1, `${kind}: visualViewport resize must reset zoom`);
+
+    handle.dispose();
+    assert.equal(listeners.get('wheel').length, 0);
+  }
 });
 
 console.log(`\nALL ${passed} REVIEW REGRESSION TESTS PASSED!`);

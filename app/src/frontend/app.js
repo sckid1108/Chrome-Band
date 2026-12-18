@@ -3,6 +3,7 @@
 
 import { esc, isScannerEntryBroken, renderChromeRamCard, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
 import { SemanticEngine, buildFolderBreadcrumb, deriveShortFolderName } from './semantic.js';
+import { installZoomLock } from './zoom-lock.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -3664,14 +3665,31 @@ $('confirmProfileSwitchBtn')?.addEventListener('click', async () => {
   }
 });
 
+// v4 M03: Only close modal and report success when backend explicitly confirms approval applied.
 $('confirmLargeRemovalBtn')?.addEventListener('click', async () => {
+  const token = String(state.bookmarkQuarantine?.deletionHash || '').trim();
+  if (!token) {
+    showToast('No quarantined bookmark deletion set to confirm', 'warning');
+    return;
+  }
   try {
-    await tiny.api.call('confirmLargeBookmarkRemoval', {
-      approvalToken: state.bookmarkQuarantine?.deletionHash || '',
+    const res = await tiny.api.call('confirmLargeBookmarkRemoval', {
+      approvalToken: token,
     });
-    showToast('Confirmed and synced Chrome bookmark tree');
-    $('settingsModal').close();
-    await refreshBootstrap();
+    if (res?.ok === true) {
+      showToast('Confirmed and synced Chrome bookmark tree');
+      $('settingsModal').close();
+      await refreshBootstrap();
+    } else if (res?.disconnected) {
+      showToast(res.reason || 'Chrome extension is disconnected — reconnect and try again', 'error');
+      await refreshBootstrap();
+    } else if (res?.quarantined) {
+      showToast(res.reason || 'Pending bookmark deletion set changed — please review the updated count', 'warning');
+      await refreshBootstrap();
+    } else {
+      showToast(res?.reason || 'Bookmark deletion approval was rejected', 'error');
+      await refreshBootstrap();
+    }
   } catch (err) {
     showToast(String(err?.message || err), 'error');
   }
@@ -3738,6 +3756,7 @@ async function enforceWindowMinSize() {
 }
 
 // Boot
+installZoomLock({ windowKind: 'main' });
 enforceWindowMinSize();
 startChromeMemoryPoller();
 refreshBootstrap().catch((err) => {

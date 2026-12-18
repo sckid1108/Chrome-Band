@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chrome-Band",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "Offload tabs, CRUD/sync bookmarks, save sessions, local AI summaries, & link portable Chrome-Band desktop app",
   "icons": {
     "16": "icons/icon16.png",

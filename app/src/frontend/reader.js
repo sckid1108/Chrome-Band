@@ -1,6 +1,8 @@
 // Chrome-Band Standalone Offline Reader / Diff Window Controller (Vanilla ES Module)
 // Supports resizing up to 100% larger (2x default 460x580 -> 920x1160) via the lower-right window grip.
 
+import { installZoomLock } from './zoom-lock.js';
+
 const $ = (id) => document.getElementById(id);
 
 const BASE_W = 460;
@@ -461,6 +463,8 @@ tiny.api.on('ai-settings-changed', (nextAi) => {
 });
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
+
+installZoomLock({ windowKind: 'reader' });
 
 (async () => {
   try {

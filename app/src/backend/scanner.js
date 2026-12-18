@@ -328,10 +328,25 @@ export async function readTextBounded(res, maxBytes = MAX_FETCH_BODY_BYTES) {
   return text;
 }
 
-// Keeps AbortController deadline active through full body consumption (R09).
-async function fetchTextWithLimits(url, opts = {}, { timeoutMs = 10000, maxBytes = MAX_FETCH_BODY_BYTES, readBody = true } = {}) {
+// Keeps AbortController deadline active through full body consumption (R09)
+// and propagates optional external cancellation signal (v4 H02).
+async function fetchTextWithLimits(
+  url,
+  opts = {},
+  { timeoutMs = 10000, maxBytes = MAX_FETCH_BODY_BYTES, readBody = true, signal = null } = {}
+) {
+  if (signal?.aborted) {
+    const abortErr = new Error('Cancelled');
+    abortErr.name = 'AbortError';
+    abortErr._offlineAborted = signal.reason === 'offline-policy';
+    throw abortErr;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort(signal.reason || 'cancelled');
+  if (signal) {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     const res = await fetch(url, {
       ...opts,
@@ -348,13 +363,27 @@ async function fetchTextWithLimits(url, opts = {}, { timeoutMs = 10000, maxBytes
     const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
     let text = '';
     if (readBody && ok) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Cancelled');
+        abortErr.name = 'AbortError';
+        abortErr._offlineAborted = signal.reason === 'offline-policy';
+        throw abortErr;
+      }
       text = await readTextBounded(res, maxBytes);
     } else if (!readBody) {
       try { await res.body?.cancel?.(); } catch {}
     }
     return { ok, status, statusText, contentType, text };
+  } catch (err) {
+    if (signal?.aborted && signal.reason === 'offline-policy' && err && typeof err === 'object') {
+      err._offlineAborted = true;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
+    if (signal) {
+      try { signal.removeEventListener('abort', onExternalAbort); } catch {}
+    }
   }
 }
 
@@ -371,10 +400,35 @@ export class UrlScanner {
     this.maintenanceTimer = null;
     this.scanning = false;
     this.inFlightItems = new Set();
+    this.bgAbortControllers = new Set();
   }
 
   isOfflineMode() {
     return this.db?.getSetting?.('offline_no_background_network', 'false') === 'true';
+  }
+
+  // v4 H02: Cancel all in-flight background fetches immediately when offline mode is enabled or stopping.
+  abortBackgroundWork() {
+    for (const ctrl of [...this.bgAbortControllers]) {
+      ctrl._offlineAborted = true;
+      try { ctrl.abort('offline-policy'); } catch {}
+    }
+    this.bgAbortControllers.clear();
+  }
+
+  _createBackgroundSignal(background) {
+    if (!background) {
+      return { controller: null, signal: null, cleanup: () => {} };
+    }
+    const controller = new AbortController();
+    this.bgAbortControllers.add(controller);
+    return {
+      controller,
+      signal: controller.signal,
+      cleanup: () => {
+        this.bgAbortControllers.delete(controller);
+      },
+    };
   }
 
   getMetrics(nowMs = Date.now()) {
@@ -413,7 +467,7 @@ export class UrlScanner {
     // Gentle background link-health check every 15 minutes ONLY when explicitly opted in & online (R12)
     this.healthTimer = setInterval(() => {
       if (!this.isOfflineMode() && this.db.getSetting('background_health_audit', 'false') === 'true') {
-        this.runHealthAuditBatch(3).catch(() => {});
+        this.runHealthAuditBatch(3, { background: true }).catch(() => {});
       }
     }, 15 * 60 * 1000);
 
@@ -451,21 +505,28 @@ export class UrlScanner {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;
     }
+    this.abortBackgroundWork();
   }
 
-  async scanItem(itemId) {
+  async scanItem(itemId, { background = false } = {}) {
+    if (background && this.isOfflineMode()) {
+      return { itemId, skipped: true, skippedOffline: true };
+    }
     if (this.inFlightItems.has(itemId)) {
       return { itemId, skipped: true, reason: 'Already scanning' };
     }
     this.inFlightItems.add(itemId);
     try {
-      return await this._scanItemInternal(itemId);
+      return await this._scanItemInternal(itemId, { background });
     } finally {
       this.inFlightItems.delete(itemId);
     }
   }
 
-  async _scanItemInternal(itemId) {
+  async _scanItemInternal(itemId, { background = false } = {}) {
+    if (background && this.isOfflineMode()) {
+      return { itemId, skipped: true, skippedOffline: true };
+    }
     const entry = this.db.getWatchEntry(itemId);
     if (!entry) throw new Error('Item not found');
     const startUrlRev = Number(entry.url_revision || 1);
@@ -486,6 +547,7 @@ export class UrlScanner {
     let healthDetail = '200 OK';
     let discoveredFeed = entry.feed_url || null;
     const hasSelector = !!(entry.css_selector && String(entry.css_selector).trim());
+    const { controller: bgCtrl, signal: bgSignal, cleanup: cleanupBg } = this._createBackgroundSignal(background);
 
     try {
       // Mode 1: Chrome Extension session/DOM fetch (auth-walled or complex CSS selector)
@@ -493,6 +555,9 @@ export class UrlScanner {
         (entry.fetch_mode === 'chrome' || (entry.fetch_mode === 'selector' && hasSelector)) &&
         this.bridge?.isConnected()
       ) {
+        if (background && this.isOfflineMode()) {
+          return { itemId, skipped: true, skippedOffline: true };
+        }
         try {
           const extRes = await this.bridge.callExtension('scanner.fetchPage', {
             url,
@@ -522,7 +587,10 @@ export class UrlScanner {
       // Mode 2: Direct backend fetch (RSS/Atom auto-discovery or HTML Readability/Selector)
       if (!extractedText) {
         if (entry.fetch_mode === 'auto' && entry.feed_url) {
-          const fRes = await fetchTextWithLimits(entry.feed_url, {}, { timeoutMs: 10000 });
+          if (background && this.isOfflineMode()) {
+            return { itemId, skipped: true, skippedOffline: true };
+          }
+          const fRes = await fetchTextWithLimits(entry.feed_url, {}, { timeoutMs: 10000, signal: bgSignal });
           if (fRes.ok) {
             const feedTxt = extractFeedText(fRes.text);
             if (feedTxt) {
@@ -535,7 +603,10 @@ export class UrlScanner {
         }
 
         if (!extractedText) {
-          const res = await fetchTextWithLimits(url, {}, { timeoutMs: 10000 });
+          if (background && this.isOfflineMode()) {
+            return { itemId, skipped: true, skippedOffline: true };
+          }
+          const res = await fetchTextWithLimits(url, {}, { timeoutMs: 10000, signal: bgSignal });
           httpStatus = res.status;
           if (!res.ok) {
             healthDetail = `HTTP ${res.status} ${res.statusText || 'Error'}`.trim();
@@ -574,9 +645,9 @@ export class UrlScanner {
             // Try RSS/Atom auto-discovery on first check in 'auto' mode
             if (entry.fetch_mode === 'auto' && !entry.feed_url) {
               const foundFeed = discoverFeedUrl(rawText, url);
-              if (foundFeed) {
+              if (foundFeed && !(background && this.isOfflineMode())) {
                 try {
-                  const feedRes = await fetchTextWithLimits(foundFeed, {}, { timeoutMs: 6000 });
+                  const feedRes = await fetchTextWithLimits(foundFeed, {}, { timeoutMs: 6000, signal: bgSignal });
                   if (feedRes.ok) {
                     const feedTxt = extractFeedText(feedRes.text);
                     if (feedTxt) {
@@ -600,6 +671,10 @@ export class UrlScanner {
         }
       }
     } catch (err) {
+      // v4 H02: Policy-driven offline cancellation must preserve due time & last successful status without error.
+      if (background && (bgCtrl?._offlineAborted || err?._offlineAborted || (bgCtrl?.signal?.aborted && this.isOfflineMode()))) {
+        return { itemId, skipped: true, skippedOffline: true };
+      }
       const msg = err?.name === 'AbortError' ? 'Request timed out' : String(err?.message || err);
       // M01 (Review v3): Conditional transactional completion on failure — NEVER mark a replacement URL or disabled/deleted watch broken!
       const wRes = this.db.recordWatchCheck(itemId, {
@@ -613,6 +688,8 @@ export class UrlScanner {
       }
       this.onDataChange('scanner');
       return { itemId, error: msg };
+    } finally {
+      cleanupBg();
     }
 
     // H05: Reject stale completion if item's URL changed while scan was in flight!
@@ -797,7 +874,23 @@ export class UrlScanner {
         };
       }
 
-      const res = await fetchTextWithLimits(item.url, {}, { timeoutMs: 10000 });
+      const { controller: bgCtrl, signal: bgSignal, cleanup: cleanupBg } = this._createBackgroundSignal(background);
+      let res;
+      try {
+        res = await fetchTextWithLimits(item.url, {}, { timeoutMs: 10000, signal: bgSignal });
+      } catch (err) {
+        if (background && (bgCtrl?._offlineAborted || err?._offlineAborted || (bgCtrl?.signal?.aborted && this.isOfflineMode()))) {
+          return {
+            captured: false,
+            skippedOffline: true,
+            changed: false,
+            snapshots: this.db.listSnapshots(itemId, 5),
+          };
+        }
+        throw err;
+      } finally {
+        cleanupBg();
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} ${res.statusText || 'Error'}`.trim());
       }
@@ -851,15 +944,20 @@ export class UrlScanner {
     };
   }
 
-  // Bounded concurrent work queue with per-host serialization (R09)
-  async _runBoundedWatchQueue(items, concurrency = SCAN_QUEUE_CONCURRENCY) {
+  // Bounded concurrent work queue with per-host serialization (R09) and mid-batch offline policy check (v4 H02)
+  async _runBoundedWatchQueue(items, concurrency = SCAN_QUEUE_CONCURRENCY, { background = false } = {}) {
     const queue = [...items];
     const activeHosts = new Set();
     let scanned = 0;
     let updated = 0;
+    let skippedOffline = false;
 
     const worker = async () => {
       while (queue.length > 0) {
+        if (background && this.isOfflineMode()) {
+          skippedOffline = true;
+          break;
+        }
         let pickedIdx = -1;
         let pickedHost = '__other__';
         for (let i = 0; i < queue.length; i++) {
@@ -874,10 +972,15 @@ export class UrlScanner {
           await new Promise((r) => setTimeout(r, 15));
           continue;
         }
+        if (background && this.isOfflineMode()) {
+          skippedOffline = true;
+          break;
+        }
         const entry = queue.splice(pickedIdx, 1)[0];
         activeHosts.add(pickedHost);
         try {
-          const res = await this.scanItem(entry.item_id || entry.id).catch(() => null);
+          const res = await this.scanItem(entry.item_id || entry.id, { background }).catch(() => null);
+          if (res?.skippedOffline) skippedOffline = true;
           if (!res?.skipped) scanned++;
           if (res?.changed) updated++;
         } finally {
@@ -888,15 +991,18 @@ export class UrlScanner {
 
     const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, items.length));
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    return { scanned, updated };
+    return { scanned, updated, skippedOffline };
   }
 
   async scanDueWatches(limit = 60) {
+    if (this.isOfflineMode()) {
+      return { scanned: 0, updated: 0, skippedOffline: true, ...this.getMetrics() };
+    }
     if (this.scanning) return { scanned: 0, updated: 0, ...this.getMetrics() };
     this.scanning = true;
     try {
       const due = this.db.listDueWatches(Date.now(), limit);
-      const res = await this._runBoundedWatchQueue(due, SCAN_QUEUE_CONCURRENCY);
+      const res = await this._runBoundedWatchQueue(due, SCAN_QUEUE_CONCURRENCY, { background: true });
       return { ...res, ...this.getMetrics() };
     } finally {
       this.scanning = false;
@@ -908,7 +1014,7 @@ export class UrlScanner {
     this.scanning = true;
     try {
       const entries = this.db.listScannerEntries().filter((e) => e.enabled);
-      const res = await this._runBoundedWatchQueue(entries, SCAN_QUEUE_CONCURRENCY);
+      const res = await this._runBoundedWatchQueue(entries, SCAN_QUEUE_CONCURRENCY, { background: false });
       return { ...res, ...this.getMetrics() };
     } finally {
       this.scanning = false;
@@ -916,57 +1022,76 @@ export class UrlScanner {
   }
 
   // Independent Link-Health audit: records last_health_check on EVERY link and NEVER mutates watch state (R07)
-  async runHealthAuditBatch(limit = 8) {
+  // v4 H02: Enforces offline_no_background_network before every item and before HEAD->GET fallback retries.
+  async runHealthAuditBatch(limit = 8, { background = false } = {}) {
     if (this.isOfflineMode()) {
       return { checked: 0, broken: 0, skippedOffline: true };
     }
     const candidates = this.db.listItemsForHealthAudit(limit);
     let checked = 0;
     let broken = 0;
+    let skippedOffline = false;
+    const { controller: bgCtrl, signal: bgSignal, cleanup: cleanupBg } = this._createBackgroundSignal(background);
 
-    for (const item of candidates) {
-      const checkedAt = Date.now();
-      try {
-        let res = await fetchTextWithLimits(item.url, { method: 'HEAD' }, { timeoutMs: 6500, readBody: false });
-        // Some servers reject HEAD with 405/403/400 — retry with lightweight bounded GET
-        if (res.status === 405 || res.status === 403 || res.status === 400) {
-          res = await fetchTextWithLimits(item.url, { method: 'GET' }, { timeoutMs: 7500, readBody: false });
+    try {
+      for (const item of candidates) {
+        if (this.isOfflineMode()) {
+          skippedOffline = true;
+          break;
         }
-        checked++;
-        if (res.status >= 400) {
+        const checkedAt = Date.now();
+        try {
+          let res = await fetchTextWithLimits(item.url, { method: 'HEAD' }, { timeoutMs: 6500, readBody: false, signal: bgSignal });
+          // Some servers reject HEAD with 405/403/400 — retry with lightweight bounded GET only if still online
+          if (res.status === 405 || res.status === 403 || res.status === 400) {
+            if (this.isOfflineMode()) {
+              skippedOffline = true;
+              break;
+            }
+            res = await fetchTextWithLimits(item.url, { method: 'GET' }, { timeoutMs: 7500, readBody: false, signal: bgSignal });
+          }
+          checked++;
+          if (res.status >= 400) {
+            const hRes = this.db.recordHealthCheck(item.id, {
+              status: 'error',
+              httpStatus: res.status,
+              detail: `HTTP ${res.status} ${res.statusText || 'Error'}`.trim(),
+              checkedAt,
+              expectedUrl: item.url,
+            });
+            if (hRes?.committed) broken++;
+          } else {
+            this.db.recordHealthCheck(item.id, {
+              status: 'ok',
+              httpStatus: res.status,
+              detail: `${res.status} OK`,
+              checkedAt,
+              expectedUrl: item.url,
+            });
+          }
+        } catch (err) {
+          if (bgCtrl?._offlineAborted || err?._offlineAborted || (bgCtrl?.signal?.aborted && this.isOfflineMode())) {
+            skippedOffline = true;
+            break;
+          }
+          checked++;
+          const msg = err?.name === 'AbortError' ? 'Timed out' : 'Unreachable';
           const hRes = this.db.recordHealthCheck(item.id, {
             status: 'error',
-            httpStatus: res.status,
-            detail: `HTTP ${res.status} ${res.statusText || 'Error'}`.trim(),
+            httpStatus: 0,
+            detail: msg,
             checkedAt,
             expectedUrl: item.url,
           });
           if (hRes?.committed) broken++;
-        } else {
-          this.db.recordHealthCheck(item.id, {
-            status: 'ok',
-            httpStatus: res.status,
-            detail: `${res.status} OK`,
-            checkedAt,
-            expectedUrl: item.url,
-          });
         }
-      } catch (err) {
-        checked++;
-        const msg = err?.name === 'AbortError' ? 'Timed out' : 'Unreachable';
-        const hRes = this.db.recordHealthCheck(item.id, {
-          status: 'error',
-          httpStatus: 0,
-          detail: msg,
-          checkedAt,
-          expectedUrl: item.url,
-        });
-        if (hRes?.committed) broken++;
       }
+    } finally {
+      cleanupBg();
     }
 
     if (checked > 0) this.onDataChange('scanner');
-    return { checked, broken };
+    return { checked, broken, ...(skippedOffline ? { skippedOffline: true } : {}) };
   }
 
   // ── Snooze / Resurface Later Processor ─────────────────────────────────────

@@ -78,7 +78,7 @@ Keeping dozens or hundreds of Google Chrome tabs open consumes gigabytes of RAM,
 - **Windows 10 / 11** (WebView2 Runtime is built into Windows)
 - **Google Chrome** (for the companion MV3 extension)
 - **Node.js 22+** & **pnpm**
-- **[TinyJS CLI v0.82.0+](https://github.com/tarwin/tinyjsapp/releases)** installed on your `PATH`
+- **[TinyJS CLI v0.83.1+](https://github.com/tarwin/tinyjsapp/releases)** installed on your `PATH`
 
 ### 1. Clone & Build Portable Release
 

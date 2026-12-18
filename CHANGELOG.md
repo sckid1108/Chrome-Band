@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-17
+
+### Upgraded
+- **TinyJS Runtime Upgraded to `v0.83.1` (`txiki.js 26.11.0`)**:
+  - Updated `app/tinyjs.json` (`minTinyjsVersion: "0.83.1"`) and refreshed `app/types/tiny.d.ts`, bringing native WebView2 `ProcessFailed` / `BrowserProcessExited` handling and clean `CoreWebView2Controller` teardown in `launcher.exe`.
+
+### Fixed (Software Review v4 — All 11 Findings C01–C02, H01–H04, M01–M04, L01)
+- **C01 · Empty-Folder-Only Compensating Deletion**: Compensating folder deletion now exclusively uses Chrome's empty-folder-only `bookmarks.remove` (never `bookmarks.removeTree`), requires a verified empty `children` array from `bookmarks.getSubTree`, downgrades any legacy persisted compensating `removeTree` rows, and routes timeouts, incomplete/non-empty responses, or failed removals to `review`.
+- **C02 · Zero Speculative Binding on Uncertain Creates**: Timed-out `bookmarks.create` operations never auto-bind a permanent `chrome_bookmark_id` from title/parent/URL equality. Candidate matches are stored separately on the `review` sync record (`candidateMatches`), leaving local entities safely unbound until explicit user association (`confirmUncertainCreateAssociation`, with duplicate-mirror absorption & audit logging).
+- **H01 · Legacy Ownerless Bookmark Mirror Isolation**: First-time profile pairing isolates legacy ownerless mirrored bookmarks/folders (`chrome_bookmark_id IS NOT NULL`) into a separate `__legacy_unassigned__` archive instead of adopting them into a newly paired Chrome profile, preventing cross-profile note/tag/snapshot leakage on colliding Chrome IDs while preserving full recovery via `claimLegacyBookmarkArchive`.
+- **H02 · Mid-Batch Offline Enforcement & Background Cancellation**: `UrlScanner` now carries foreground vs. background intent into `scanItem`, `_runBoundedWatchQueue`, and `runHealthAuditBatch`, checking `offline_no_background_network` before every outbound request (including Chrome-assisted fetches, feeds, RSS discovery, and HEAD→GET health fallbacks), stopping dequeue immediately on toggle, and aborting cancellable background fetches via `abortBackgroundWork()` without advancing due clocks or marking skipped items broken.
+- **H03 · Exception-Safe SQLite Transaction Entry & Contention Handling**: `ChromeBandDB._tx()` now acquires `BEGIN IMMEDIATE` / `SAVEPOINT` before incrementing `_txDepth`, restores exact prior depth in `finally`, checkpoints only on successful outermost commit, surfaces checkpoint failures via `getLastCheckpointStatus()` without throwing after committed writes, and safely closes SQLite handles even if final checkpoint fails.
+- **H04 · Single Canonical Packaged Portable Data Root**: `resolveSelfContainedDataDir()` now enforces one canonical absolute root beside `chrome-band.exe` for all implicit candidates, resolves relative `appPathsData` against the executable directory (never an arbitrary shortcut working directory), normalizes dot segments, and explicitly refuses Windows `AppData` and UNC paths while keeping `CHROME_BAND_DATA_DIR` as an explicit override.
+- **M01 · Revision-Scoped Semantic Indexing**: Constrained `listItemsForEmbedding()` snapshot excerpts by both `item_id` and `url_revision` with deterministic `ORDER BY created_at DESC, rowid DESC`, invalidated embeddings on local and Chrome-originated URL changes, and added `url_revision` staleness rejection in `upsertEmbeddingsBatch()` and `SemanticEngine`.
+- **M02 · Build Publication Journal & Portable Marker Safety**: `scripts/build.ps1` now refuses publication under `.build.lock` if an unresolved `.swap-journal.json` already exists, validates every swap path inside the publication root, prepares and verifies `data/.portable` before Phase B activation, and retains backups and the journal until all postconditions pass.
+- **M03 · Truthful Bookmark Quarantine Approval**: `confirmLargeBookmarkRemoval` requires the exact displayed `approvalToken` (never substituting the stored hash on empty input) and returns explicit `ok` / `disconnected` / `quarantined` / `rejected` outcomes; the UI only closes the modal and emits a success toast when `res?.ok === true`.
+- **M04 · Atomic Single-Flight Startup Initialization**: Refactored `ensureInitialized()` in `app/src/backend/main.js` onto `createSingleFlightInitializer()` so resources are constructed in a temporary context, cleaned up completely on partial startup failure, published only after required steps succeed, and retriable on transient errors while concurrent callers share one in-flight startup.
+- **L01 · Shared Screen Zoom Lock Policy**: Extracted `app/src/frontend/zoom-lock.js` (`installZoomLock`, `ZOOM_POLICIES`, `isZoomShortcutEvent`) shared across both the main band and Offline Reader windows with consistent wheel, keyboard, gesture, and `visualViewport` zoom locking, surfaced native `setZoom(1)` errors, and retained normal scrolling, OS DPI scaling, and Reader `A-` / `A+` text-size controls.
+- **Regression Suite**: Expanded `pnpm test` from 37 to **48 passing tests** (including real two-connection SQLite contention, live `scripts/build.ps1` fault-injection tests, and full Review v4 Appendix A probe verification).
+
 ## [0.8.3] - 2026-12-16
 
 ### Fixed
