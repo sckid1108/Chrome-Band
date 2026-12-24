@@ -56,6 +56,7 @@ function clampBandWidth(w) {
 class WindowsAppBarFFI {
   constructor() {
     this.available = false;
+    this.kernel32 = null;
     this.user32 = null;
     this.shell32 = null;
     this.registeredHwnd = null;
@@ -66,8 +67,15 @@ class WindowsAppBarFFI {
     if (!isWin) return;
 
     try {
+      this.kernel32 = dlopen('kernel32.dll', {
+        GetCurrentProcessId: { args: [], returns: 'u32' },
+      });
       this.user32 = dlopen('user32.dll', {
         FindWindowA: { args: ['pointer', 'string'], returns: 'pointer' },
+        FindWindowExA: { args: ['pointer', 'pointer', 'pointer', 'pointer'], returns: 'pointer' },
+        GetWindowThreadProcessId: { args: ['pointer', 'buffer'], returns: 'u32' },
+        IsWindowVisible: { args: ['pointer'], returns: 'i32' },
+        GetWindowTextA: { args: ['pointer', 'buffer', 'i32'], returns: 'i32' },
         MonitorFromWindow: { args: ['pointer', 'u32'], returns: 'pointer' },
         GetMonitorInfoA: { args: ['pointer', 'buffer'], returns: 'i32' },
         MoveWindow: { args: ['pointer', 'i32', 'i32', 'i32', 'i32', 'i32'], returns: 'i32' },
@@ -82,10 +90,43 @@ class WindowsAppBarFFI {
     }
   }
 
-  findMainHwnd(title = 'Chrome-Band') {
+  // Locate our own process's main visible top-level window by PID + title prefix ("Chrome-Band"),
+  // so dynamic live CPU/RAM telemetry in the title bar never breaks Windows AppBar docking
+  // and never matches child windows ("Offline Reader — ...") or external processes.
+  findMainHwnd(titlePrefix = 'Chrome-Band') {
     if (!this.available) return null;
-    const hwnd = this.user32.symbols.FindWindowA(null, title);
-    return hwnd || null;
+    try {
+      const myPid = this.kernel32?.symbols?.GetCurrentProcessId?.() || 0;
+      const u32 = this.user32.symbols;
+      if (myPid && u32.FindWindowExA && u32.GetWindowThreadProcessId && u32.GetWindowTextA) {
+        const pidBuf = new Uint8Array(4);
+        const pidView = new DataView(pidBuf.buffer);
+        const titleBuf = new Uint8Array(260);
+        let cur = null;
+        for (let guard = 0; guard < 2048; guard++) {
+          cur = u32.FindWindowExA(null, cur, null, null);
+          if (!cur || String(cur) === '0') break;
+          pidView.setUint32(0, 0, true);
+          u32.GetWindowThreadProcessId(cur, pidBuf);
+          if (pidView.getUint32(0, true) !== myPid) continue;
+          if (!u32.IsWindowVisible(cur)) continue;
+          titleBuf.fill(0);
+          const len = u32.GetWindowTextA(cur, titleBuf, 256);
+          if (len <= 0) continue;
+          let winTitle = '';
+          for (let i = 0; i < len && titleBuf[i] !== 0; i++) {
+            winTitle += String.fromCharCode(titleBuf[i]);
+          }
+          if (winTitle === titlePrefix || winTitle.startsWith(`${titlePrefix} `)) {
+            return cur;
+          }
+        }
+      }
+    } catch {
+      // Fall back to exact FindWindowA below
+    }
+    const hwnd = this.user32.symbols.FindWindowA(null, titlePrefix);
+    return hwnd && String(hwnd) !== '0' ? hwnd : null;
   }
 
   getMonitorWorkRectPx(hwnd) {
@@ -235,8 +276,10 @@ class WindowsAppBarFFI {
 
   close() {
     this.unregister();
+    try { this.kernel32?.close(); } catch {}
     try { this.user32?.close(); } catch {}
     try { this.shell32?.close(); } catch {}
+    this.kernel32 = null;
     this.user32 = null;
     this.shell32 = null;
     this.available = false;

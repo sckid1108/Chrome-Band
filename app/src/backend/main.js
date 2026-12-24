@@ -557,6 +557,7 @@ async function getScopedState(scopes = ['all']) {
     patch.unresolvedSyncCount = syncCounts.unresolved;
     patch.syncQueueItems = db.listSyncOps({ includeFailed: true });
     patch.bookmarkQuarantine = parseJsonObjectSetting(db.getSetting('bookmark_quarantine_json', ''));
+    patch.hasLegacyBookmarkArchive = db.hasLegacyUnassignedArchive();
   }
   if (scopeSet.has('sessions')) {
     patch.sessions = db.listSessionSummaries();

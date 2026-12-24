@@ -14,9 +14,11 @@ let bookmarkNotifyTimer = null;
 let activeBookmarkRpcDepth = 0;
 let bookmarkDirtyDuringRpc = false;
 const ownMutatedBookmarkIds = new Set();
+const createdIdsDuringRpc = new Set();
 const restoreOperations = new Map();
 const activeRestoreOpIds = new Set();
-const RESTORE_STORAGE_KEY = 'cb_restore_ops_v1';
+const RESTORE_OP_TTL_MS = 6 * 3600 * 1000;
+const MAX_STORED_RESTORE_OPS = 20;
 let lastAutoConnectAttempt = 0;
 
 function matchOpenTabUrl(tabUrl, targetUrl) {
@@ -122,9 +124,37 @@ async function loadRestoreOpState(opId) {
   }
 }
 
+async function pruneRestoreOpStorage(store) {
+  if (!store || typeof store.get !== 'function' || typeof store.remove !== 'function') return;
+  try {
+    const all = await store.get(null);
+    if (!all || typeof all !== 'object') return;
+    const now = Date.now();
+    const entries = [];
+    const expiredKeys = [];
+    for (const [k, v] of Object.entries(all)) {
+      if (!k.startsWith(RESTORE_KEY_PREFIX)) continue;
+      const createdAt = Number(v?.createdAt || 0);
+      if (!createdAt || now - createdAt > RESTORE_OP_TTL_MS) {
+        expiredKeys.push(k);
+      } else {
+        entries.push({ key: k, createdAt });
+      }
+    }
+    entries.sort((a, b) => b.createdAt - a.createdAt);
+    const overflowKeys = entries.slice(MAX_STORED_RESTORE_OPS).map((e) => e.key);
+    const toRemove = [...expiredKeys, ...overflowKeys];
+    if (toRemove.length > 0) {
+      await store.remove(toRemove);
+    }
+  } catch {
+    // non-fatal storage hygiene
+  }
+}
+
 async function persistRestoreOpState(opId, opState) {
   restoreOperations.set(opId, opState);
-  if (restoreOperations.size > 20) {
+  if (restoreOperations.size > MAX_STORED_RESTORE_OPS) {
     const oldest = restoreOperations.keys().next().value;
     restoreOperations.delete(oldest);
   }
@@ -634,12 +664,14 @@ async function pushBookmarkTree() {
   sendJson({ type: 'bookmarks.tree', tree });
 }
 
-// R04: Track exact in-flight desktop mutations instead of a blanket 250ms suppression timer,
-// so unrelated Chrome bookmark edits during a mutation are never silently dropped!
-function handleChromeBookmarkEvent(changedId = null) {
+// R04: Track exact in-flight desktop mutations (including newly-minted IDs from bookmarks.create!)
+// so desktop creates never fire redundant full-tree pushes while concurrent Chrome edits are never dropped.
+function handleChromeBookmarkEvent(changedId = null, { isCreateEvent = false } = {}) {
   const cid = changedId != null ? String(changedId) : null;
   if (activeBookmarkRpcDepth > 0) {
-    if (!cid || !ownMutatedBookmarkIds.has(cid)) {
+    if (isCreateEvent && cid) {
+      createdIdsDuringRpc.add(cid);
+    } else if (!cid || !ownMutatedBookmarkIds.has(cid)) {
       bookmarkDirtyDuringRpc = true;
     }
     return;
@@ -665,8 +697,10 @@ async function withBookmarkRpcTracking(targetId, fn) {
   try {
     const res = await fn();
     if (res?.id != null) {
-      ownMutatedBookmarkIds.add(String(res.id));
-      setTimeout(() => ownMutatedBookmarkIds.delete(String(res.id)), 400);
+      const resId = String(res.id);
+      createdIdsDuringRpc.delete(resId);
+      ownMutatedBookmarkIds.add(resId);
+      setTimeout(() => ownMutatedBookmarkIds.delete(resId), 400);
     }
     return res;
   } finally {
@@ -674,9 +708,13 @@ async function withBookmarkRpcTracking(targetId, fn) {
       setTimeout(() => ownMutatedBookmarkIds.delete(String(targetId)), 400);
     }
     activeBookmarkRpcDepth = Math.max(0, activeBookmarkRpcDepth - 1);
-    if (activeBookmarkRpcDepth === 0 && bookmarkDirtyDuringRpc) {
-      bookmarkDirtyDuringRpc = false;
-      scheduleBookmarkChanged();
+    if (activeBookmarkRpcDepth === 0) {
+      const hasForeignCreates = createdIdsDuringRpc.size > 0;
+      createdIdsDuringRpc.clear();
+      if (bookmarkDirtyDuringRpc || hasForeignCreates) {
+        bookmarkDirtyDuringRpc = false;
+        scheduleBookmarkChanged();
+      }
     }
   }
 }
@@ -1093,6 +1131,7 @@ async function handleRpcCall({ id, action, payload }) {
             failures,
             resumePersisted,
           };
+          pruneRestoreOpStorage(chrome.storage?.session || chrome.storage?.local).catch(() => {});
         } finally {
           activeRestoreOpIds.delete(opId);
         }
@@ -1258,11 +1297,17 @@ async function handleRpcCall({ id, action, payload }) {
           try {
             const r = await fetch(targetUrl, { credentials: 'include', signal: controller.signal });
             const html = await readResponseTextBounded(r, maxBytes);
-            text = html
-              .replace(/<!--[\s\S]*?-->/g, ' ')
-              .replace(/<(script|style|noscript|svg|head|nav|footer|aside|template)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, ' ')
-              .replace(/<\/(?:p|div|li|tr|h[1-6]|section|blockquote)>/gi, '\n')
-              .replace(/<br\s*\/?>/gi, '\n')
+            let stripped = html.replace(/<!--[\s\S]*?-->/g, ' ');
+            const dropRe = /<(script|style|noscript|svg|iframe|template|head|object|embed|canvas|select|nav|footer|aside|dialog|menu)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi;
+            for (let pass = 0; pass < 3; pass++) {
+              const next = stripped.replace(dropRe, ' ');
+              if (next === stripped) break;
+              stripped = next;
+            }
+            text = stripped
+              .replace(/<(script|style|noscript|svg|template)\b[\s\S]*$/gi, ' ')
+              .replace(/<\/(?:p|div|li|tr|h[1-6]|section|blockquote|article|header|pre)>/gi, '\n')
+              .replace(/<(?:br|hr)\b[^>]*\/?>/gi, '\n')
               .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' ')
               .replace(/&nbsp;/gi, ' ')
               .replace(/&amp;/gi, '&')
@@ -1270,6 +1315,8 @@ async function handleRpcCall({ id, action, payload }) {
               .replace(/&gt;/gi, '>')
               .replace(/&quot;/gi, '"')
               .replace(/&#39;|&apos;/gi, "'")
+              .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n) || 32))
+              .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16) || 32))
               .replace(/[ \t]+/g, ' ')
               .replace(/\n{3,}/g, '\n\n')
               .trim()
@@ -1330,7 +1377,18 @@ async function handleRpcCall({ id, action, payload }) {
               gap: '10px',
               pointerEvents: 'none',
             });
-            banner.innerHTML = '<span>Chrome-Band Element Picker — Click any element to watch (Esc to cancel)</span><code id="__cb_picker_sel" style="background:rgba(0,0,0,0.28);padding:2px 6px;border-radius:4px;font-weight:400">hover…</code>';
+            const bannerLabel = document.createElement('span');
+            bannerLabel.textContent = 'Chrome-Band Element Picker — Click any element to watch (Esc to cancel)';
+            const bannerCode = document.createElement('code');
+            bannerCode.id = '__cb_picker_sel';
+            Object.assign(bannerCode.style, {
+              background: 'rgba(0,0,0,0.28)',
+              padding: '2px 6px',
+              borderRadius: '4px',
+              fontWeight: '400',
+            });
+            bannerCode.textContent = 'hover…';
+            banner.append(bannerLabel, bannerCode);
             document.documentElement.appendChild(banner);
 
             const highlight = document.createElement('div');
@@ -1391,9 +1449,14 @@ async function handleRpcCall({ id, action, payload }) {
               document.removeEventListener('mousemove', onMove, true);
               document.removeEventListener('click', onClick, true);
               document.removeEventListener('keydown', onKey, true);
+              window.removeEventListener('pagehide', onPageHide);
               banner.remove();
               highlight.remove();
               delete window.__chromeBandPickerCleanup;
+            };
+
+            const onPageHide = () => {
+              cleanup();
             };
 
             const onClick = (ev) => {
@@ -1425,6 +1488,7 @@ async function handleRpcCall({ id, action, payload }) {
             document.addEventListener('mousemove', onMove, true);
             document.addEventListener('click', onClick, true);
             document.addEventListener('keydown', onKey, true);
+            window.addEventListener('pagehide', onPageHide, { once: true });
           },
         });
         result = { started: true, tabId: tab.id };
@@ -1468,7 +1532,16 @@ async function handleRpcCall({ id, action, payload }) {
 
 chrome.tabs.onCreated.addListener(scheduleTabsSnapshot);
 chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
-  if (changeInfo.status || changeInfo.title || changeInfo.url || changeInfo.pinned !== undefined || changeInfo.discarded !== undefined || changeInfo.groupId !== undefined) {
+  if (
+    changeInfo.status ||
+    changeInfo.title ||
+    changeInfo.url ||
+    changeInfo.favIconUrl !== undefined ||
+    changeInfo.audible !== undefined ||
+    changeInfo.pinned !== undefined ||
+    changeInfo.discarded !== undefined ||
+    changeInfo.groupId !== undefined
+  ) {
     scheduleTabsSnapshot();
   }
 });
@@ -1484,7 +1557,7 @@ if (chrome.tabGroups) {
   chrome.tabGroups.onRemoved.addListener(scheduleTabsSnapshot);
 }
 
-chrome.bookmarks.onCreated.addListener((id) => handleChromeBookmarkEvent(id));
+chrome.bookmarks.onCreated.addListener((id) => handleChromeBookmarkEvent(id, { isCreateEvent: true }));
 chrome.bookmarks.onChanged.addListener((id) => handleChromeBookmarkEvent(id));
 chrome.bookmarks.onMoved.addListener((id) => handleChromeBookmarkEvent(id));
 chrome.bookmarks.onRemoved.addListener((id) => handleChromeBookmarkEvent(id));

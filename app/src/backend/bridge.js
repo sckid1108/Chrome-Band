@@ -256,7 +256,7 @@ export class ExtensionBridge {
       return jsonResponse({
         ok: true,
         app: 'Chrome-Band',
-        version: '0.8.4',
+        version: '0.8.5',
         port: this.port,
         connected: this.isConnected(),
       });

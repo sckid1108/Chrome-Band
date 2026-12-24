@@ -118,6 +118,32 @@ export function classifyChromeRamLevel(gbValue) {
   return 'ok';
 }
 
+// Formats live Chrome RAM + CPU % + System Physical RAM for the native Windows title bar.
+export function formatWindowTitleTelemetry(chromeMemory, baseTitle = 'Chrome-Band') {
+  if (!chromeMemory || typeof chromeMemory !== 'object') return baseTitle;
+  const parts = [];
+
+  if (chromeMemory.available) {
+    const privGiB = Math.max(0, Number(chromeMemory.privateGiB ?? chromeMemory.gb) || 0);
+    parts.push(`Chr ${privGiB.toFixed(2)} GB`);
+  } else if (chromeMemory.status === 'access-denied') {
+    parts.push('Chr --');
+  }
+
+  if (chromeMemory.cpuAvailable && chromeMemory.cpuPercent !== null && Number.isFinite(Number(chromeMemory.cpuPercent))) {
+    const cpuPct = Math.round(Math.max(0, Math.min(100, Number(chromeMemory.cpuPercent))));
+    parts.push(`CPU ${cpuPct}%`);
+  }
+
+  const totalSysGiB = Number(chromeMemory.totalSystemGiB ?? chromeMemory.totalSystemGb) || 0;
+  const usedSysGiB = Math.max(0, Number(chromeMemory.usedSystemGiB ?? chromeMemory.usedSystemGb) || 0);
+  if (totalSysGiB > 0) {
+    parts.push(`RAM ${usedSysGiB.toFixed(1)}/${Math.round(totalSysGiB)} GB`);
+  }
+
+  return parts.length > 0 ? `${baseTitle} — ${parts.join(' · ')}` : baseTitle;
+}
+
 export function renderChromeRamCard(chromeMemory, live, ramPeakGb = 0) {
   if (!chromeMemory?.available) return '';
   const status = String(chromeMemory.status || 'ok');
@@ -209,10 +235,8 @@ export function renderChromeRamCard(chromeMemory, live, ramPeakGb = 0) {
 }
 
 export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx = {}) {
-  const ramCardHtml = renderChromeRamCard(semanticCtx?.chromeMemory, live, semanticCtx?.ramPeakGb || 0);
   if (!live?.connected) {
     return `
-      ${ramCardHtml}
       <div class="card bg-base-100 border border-base-300 shadow-sm">
         <div class="card-body p-4 text-center items-center gap-2">
           <img src="assets/logo.png" alt="Chrome-Band" class="w-12 h-12 rounded-xl opacity-90" />
@@ -244,7 +268,7 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
   }
 
   if (tabs.length === 0) {
-    return `${ramCardHtml}<div class="text-center py-8 text-xs opacity-60">No matching open tabs in Chrome.</div>`;
+    return `<div class="text-center py-8 text-xs opacity-60">No matching open tabs in Chrome.</div>`;
   }
 
   // Group live tabs by Chrome Window
@@ -255,7 +279,7 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
   }
 
   let winIdx = 0;
-  return ramCardHtml + Array.from(byWin.entries())
+  return Array.from(byWin.entries())
     .map(([winId, winTabs]) => {
       winIdx++;
       const rows = winTabs

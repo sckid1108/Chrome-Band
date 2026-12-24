@@ -35,7 +35,16 @@ const { isOsUserProfileAppDataPath, resolveSelfContainedDataDir } = await import
   'file:///' + path.join(backendDir, 'portable.js').replaceAll('\\', '/')
 );
 const { SemanticEngine } = await import('file:///' + path.join(frontendDir, 'semantic.js').replaceAll('\\', '/'));
-const { isScannerEntryBroken, renderScannerView, renderInboxTreeView, formatMemoryGb, classifyChromeRamLevel, renderChromeRamCard } = await import(
+const {
+  isScannerEntryBroken,
+  renderScannerView,
+  renderInboxTreeView,
+  renderLiveTabsView,
+  formatMemoryGb,
+  classifyChromeRamLevel,
+  renderChromeRamCard,
+  formatWindowTitleTelemetry,
+} = await import(
   'file:///' + path.join(frontendDir, 'ui.js').replaceAll('\\', '/')
 );
 const { installZoomLock, ZOOM_POLICIES, isZoomShortcutEvent } = await import(
@@ -2922,6 +2931,219 @@ await test('v4 L01: shared zoom-lock.js applies consistent policy to main & read
     handle.dispose();
     assert.equal(listeners.get('wheel').length, 0);
   }
+});
+
+// ── v0.8.5: Title Bar CPU/System/Chrome RAM Telemetry & Live Card Removal ────
+await test('v0.8.5 title bar telemetry: samples CPU % & used System RAM, formats OS title bar, removes Live RAM card, and keeps Discard on Live sub-toolbar', async () => {
+  // 1. formatWindowTitleTelemetry formatting across normal, access-denied, and unavailable states
+  assert.equal(
+    formatWindowTitleTelemetry({
+      available: true,
+      privateGiB: 1.842,
+      cpuAvailable: true,
+      cpuPercent: 7.4,
+      usedSystemGiB: 14.23,
+      totalSystemGiB: 31.88,
+    }),
+    'Chrome-Band — Chr 1.84 GB · CPU 7% · RAM 14.2/32 GB'
+  );
+  assert.equal(
+    formatWindowTitleTelemetry({
+      available: false,
+      status: 'access-denied',
+      cpuAvailable: true,
+      cpuPercent: 21.6,
+      usedSystemGiB: 9.0,
+      totalSystemGiB: 16.0,
+    }),
+    'Chrome-Band — Chr -- · CPU 22% · RAM 9.0/16 GB'
+  );
+  assert.equal(formatWindowTitleTelemetry(null), 'Chrome-Band');
+
+  // 2. renderLiveTabsView no longer embeds #liveChromeRamCard inside the Live tab content!
+  const fakeMem = { available: true, status: 'ok', sampledCount: 4, privateGiB: 2.1, workingSetGiB: 2.6, totalSystemGiB: 32 };
+  const htmlDisconnected = renderLiveTabsView({ connected: false, tabs: [] }, '', 47821, { chromeMemory: fakeMem });
+  const htmlConnected = renderLiveTabsView(
+    { connected: true, windows: [{ id: 1 }], groups: [], tabs: [{ id: 10, windowId: 1, title: 'Docs', url: 'https://example.org', domain: 'example.org' }] },
+    '',
+    47821,
+    { chromeMemory: fakeMem }
+  );
+  assert.equal(htmlDisconnected.includes('liveChromeRamCard'), false, 'Disconnected Live view must not render liveChromeRamCard');
+  assert.equal(htmlConnected.includes('liveChromeRamCard'), false, 'Connected Live view must not render liveChromeRamCard');
+
+  // Verify app.js keeps Zzz Discard on Live sub-toolbar and polls across all tabs
+  const appSrc = fs.readFileSync(path.join(frontendDir, 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('data-action="freeze-inactive-tabs"'), 'Live sub-toolbar must expose Zzz Discard action');
+  assert.equal(appSrc.includes("state.view !== 'live' || document.hidden"), false, 'Title bar memory poller must run across all tabs');
+  assert.ok(appSrc.includes('formatWindowTitleTelemetry(mem)'), 'app.js must push telemetry to native window title');
+
+  // 3. ChromeMemoryMonitor computes exact GetSystemTimes CPU % delta & GlobalMemoryStatusEx used physical RAM
+  const memSrc = fs
+    .readFileSync(path.join(backendDir, 'chrome-memory.js'), 'utf8')
+    .replace("import { dlopen } from 'tjs:ffi';", 'const dlopen = () => { throw new Error("stub"); };');
+  const { ChromeMemoryMonitor } = await import('data:text/javascript;base64,' + Buffer.from(memSrc).toString('base64'));
+
+  let cpuTickStep = 0;
+  const cpuFrames = [
+    // Frame 0 (baseline): idle=1000, kernel=1500 (1000 idle + 500 busy kernel), user=500 -> total=2000
+    { idle: 1000n, kernel: 1500n, user: 500n },
+    // Frame 1 (+1000 total ticks: +750 idle, +900 kernel [750 idle + 150 busy], +100 user -> busy=250 / 1000 = 25.0%)
+    { idle: 1750n, kernel: 2400n, user: 600n },
+  ];
+  const writeFt = (buf, val) => {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    dv.setUint32(0, Number(val & 0xffffffffn), true);
+    dv.setUint32(4, Number((val >> 32n) & 0xffffffffn), true);
+  };
+
+  const mon = new ChromeMemoryMonitor();
+  mon.available = true;
+  mon.kernel32 = {
+    symbols: {
+      CreateToolhelp32Snapshot: () => 55,
+      Process32First: () => 0,
+      Process32Next: () => 0,
+      OpenProcess: () => 0,
+      K32GetProcessMemoryInfo: () => 0,
+      CloseHandle: () => 1,
+      GlobalMemoryStatusEx: (buf) => {
+        const dv = new DataView(buf.buffer);
+        dv.setUint32(4, 45, true); // 45% load
+        dv.setBigUint64(8, 32n * 1024n * 1024n * 1024n, true); // 32 GiB total
+        dv.setBigUint64(16, 18n * 1024n * 1024n * 1024n, true); // 18 GiB avail -> 14 GiB used
+        return 1;
+      },
+      GetSystemTimes: (idleB, kernB, userB) => {
+        const f = cpuFrames[Math.min(cpuTickStep++, cpuFrames.length - 1)];
+        writeFt(idleB, f.idle);
+        writeFt(kernB, f.kernel);
+        writeFt(userB, f.user);
+        return 1;
+      },
+    },
+  };
+  // Prime baseline frame 0, then sample frame 1
+  mon._readRawCpuTimes();
+  const snap = mon.sample({ force: true });
+  assert.equal(snap.available, true);
+  assert.equal(snap.status, 'no-processes');
+  assert.equal(snap.totalSystemGiB, 32);
+  assert.equal(snap.usedSystemGiB, 14);
+  assert.equal(snap.availSystemGiB, 18);
+  assert.equal(snap.systemMemoryLoadPercent, 45);
+  assert.equal(snap.cpuAvailable, true);
+  assert.equal(snap.cpuPercent, 25);
+});
+
+// ── v0.8.5: Chrome Extension Bookmark Create Suppression, Storage Pruning & Audible Snapshot ─
+await test('v0.8.5 extension: suppresses redundant tree push on desktop bookmarks.create, preserves concurrent user creates, prunes restore storage, and tracks audible updates', async () => {
+  const bgSrc = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  const sessionStore = {};
+  const listeners = { bookmarkCreated: [], tabUpdated: [] };
+  const sentMessages = [];
+  let simulateConcurrentUserCreate = false;
+
+  const mkListener = (bucket = null) => ({
+    addListener(fn) {
+      if (bucket) bucket.push(fn);
+    },
+  });
+
+  const fakeChrome = {
+    storage: {
+      session: {
+        get: async (query) => {
+          if (query === null) return { ...sessionStore };
+          const out = {};
+          for (const [k, def] of Object.entries(query || {})) {
+            out[k] = Object.prototype.hasOwnProperty.call(sessionStore, k) ? sessionStore[k] : def;
+          }
+          return out;
+        },
+        set: async (obj) => { Object.assign(sessionStore, obj); },
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete sessionStore[k];
+        },
+      },
+      local: { get: async (d) => d, set: async () => {} },
+    },
+    action: { setBadgeText: async () => {}, setBadgeTextColor: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+    alarms: { create() {}, onAlarm: mkListener() },
+    commands: { onCommand: mkListener() },
+    runtime: { onInstalled: mkListener(), onStartup: mkListener(), onMessage: mkListener(), getManifest: () => ({ version: '0.8.5' }), getURL: (p) => p },
+    bookmarks: {
+      onCreated: mkListener(listeners.bookmarkCreated),
+      onChanged: mkListener(),
+      onMoved: mkListener(),
+      onRemoved: mkListener(),
+      onChildrenReordered: mkListener(),
+      onImportEnded: mkListener(),
+      getTree: async () => [{ id: '0', children: [{ id: '1', title: 'Bar', children: [] }] }],
+      create: async (args) => {
+        const created = { id: '555', parentId: args.parentId || '1', title: args.title || '', url: args.url };
+        // Chrome fires onCreated BEFORE bookmarks.create promise resolves!
+        for (const fn of listeners.bookmarkCreated) fn('555', created);
+        if (simulateConcurrentUserCreate) {
+          for (const fn of listeners.bookmarkCreated) fn('999', { id: '999', parentId: '1', title: 'Concurrent User Bookmark' });
+        }
+        return created;
+      },
+    },
+    windows: { getAll: async () => [{ id: 1, focused: true, incognito: false, type: 'normal' }] },
+    tabs: {
+      onCreated: mkListener(),
+      onUpdated: mkListener(listeners.tabUpdated),
+      onRemoved: mkListener(),
+      onMoved: mkListener(),
+      onActivated: mkListener(),
+      onAttached: mkListener(),
+      onDetached: mkListener(),
+      query: async () => [{ id: 7, windowId: 1, index: 0, title: 'Music', url: 'https://music.example/', audible: true }],
+    },
+    tabGroups: { onCreated: mkListener(), onUpdated: mkListener(), onRemoved: mkListener(), query: async () => [] },
+  };
+
+  const ctx = vm.createContext({
+    chrome: fakeChrome, console, URL, Set, Map, TextDecoder, TextEncoder, Uint8Array, AbortController,
+    setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto,
+    fetch: async () => new Response('', { status: 200 }),
+    WebSocket: class FakeWS { constructor() { this.readyState = 1; } close() {} send() {} },
+  });
+  vm.runInContext(`${bgSrc}\nglobalThis.__cbExtTest = { handleRpcCall, pruneRestoreOpStorage, setConnected: (v) => { connected = v; } };`, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  ctx.__cbExtTest.setConnected(true);
+  ctx.sendJson = (m) => sentMessages.push(m);
+
+  // 1. Desktop bookmarks.create alone must NOT trigger redundant bookmarks.tree push!
+  await ctx.__cbExtTest.handleRpcCall({ id: 'c1', action: 'bookmarks.create', payload: { parentId: '1', title: 'FromApp', url: 'https://app.example/' } });
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(sentMessages.filter((m) => m.type === 'bookmarks.tree').length, 0, 'Desktop bookmarks.create must not trigger redundant bookmarks.tree push');
+
+  // 2. Concurrent foreign user bookmark create DURING desktop bookmarks.create MUST trigger bookmarks.tree push!
+  simulateConcurrentUserCreate = true;
+  await ctx.__cbExtTest.handleRpcCall({ id: 'c2', action: 'bookmarks.create', payload: { parentId: '1', title: 'FromApp2', url: 'https://app2.example/' } });
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(sentMessages.filter((m) => m.type === 'bookmarks.tree').length, 1, 'Concurrent user create in Chrome must still push bookmarks.tree');
+
+  // 3. pruneRestoreOpStorage evicts >6h expired keys and caps retained checkpoints at 20!
+  const now = Date.now();
+  sessionStore.cb_restore_op_expired = { createdAt: now - 7 * 3600 * 1000 };
+  for (let i = 0; i < 25; i++) {
+    sessionStore[`cb_restore_op_recent_${String(i).padStart(2, '0')}`] = { createdAt: now - i * 1000 };
+  }
+  sessionStore.unrelated_key = 'keep';
+  await ctx.__cbExtTest.pruneRestoreOpStorage(fakeChrome.storage.session);
+  const remainingRestoreKeys = Object.keys(sessionStore).filter((k) => k.startsWith('cb_restore_op_'));
+  assert.equal(remainingRestoreKeys.includes('cb_restore_op_expired'), false, 'Expired restore checkpoint must be pruned');
+  assert.equal(remainingRestoreKeys.length, 20, 'Retained restore checkpoints must be capped at 20');
+  assert.equal(sessionStore.unrelated_key, 'keep');
+
+  // 4. tabs.onUpdated with audible change triggers tabs.snapshot!
+  const beforeSnaps = sentMessages.filter((m) => m.type === 'tabs.snapshot').length;
+  for (const fn of listeners.tabUpdated) fn(7, { audible: true });
+  await new Promise((r) => setTimeout(r, 260));
+  assert.equal(sentMessages.filter((m) => m.type === 'tabs.snapshot').length, beforeSnaps + 1, 'Audible state change must push live tabs.snapshot');
 });
 
 console.log(`\nALL ${passed} REVIEW REGRESSION TESTS PASSED!`);

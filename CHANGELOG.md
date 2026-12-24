@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-24
+
+### Changed
+- **Live Chrome RAM + CPU % + System RAM in Native Windows Title Bar**:
+  - Moved memory telemetry out of the Live tab body into the native Windows OS title bar (`Chrome-Band — Chr 1.84 GB · CPU 7% · RAM 14.2/32 GB`), updated live across all tabs whenever the window is visible.
+  - Extended `ChromeMemoryMonitor` (`app/src/backend/chrome-memory.js`) with `GetSystemTimes` CPU utilization % and `GlobalMemoryStatusEx` used/available physical RAM (`usedSystemGiB` / `totalSystemGiB`).
+  - Relocated the 1-click `Zzz Discard (N)` inactive-tab button onto the Live sub-toolbar beside `Dedupe` and `🧹 Stale`.
+
+### Fixed (Full Codebase & Chrome Extension Audit)
+- **Desktop AppBar Docking with Dynamic Window Titles (`app/src/backend/docking.js`)**: `WindowsAppBarFFI.findMainHwnd()` now resolves the main window by matching `GetCurrentProcessId()` + visible top-level `Chrome-Band` title prefix instead of exact `FindWindowA(null, 'Chrome-Band')`, so live title-bar telemetry never breaks Windows AppBar docking or matches child Reader windows.
+- **Settings Sync Safety UI (`app/src/frontend/app.js`, `app/src/frontend/index.html`, `app/src/backend/main.js`)**: Wired actionable `Link #ID` association buttons (`confirmUncertainCreateAssociation`) on reviewed `bookmarks.create` queue entries and a `Claim into Current Profile` banner (`claimLegacyBookmarkArchive`) for isolated pre-profile legacy bookmark archives; removed ~280 lines of dead legacy `#readerModal` / `#diffModal` DOM and JS superseded by the standalone Reader window.
+- **Chrome Extension v0.8.5 (`extension/background.js`, `extension/popup.js`, `extension/manifest.json`)**:
+  - Eliminated redundant full `pushBookmarkTree()` round-trips after desktop-originated `bookmarks.create` RPCs by tracking in-flight `onCreated` IDs (`createdIdsDuringRpc`) while preserving concurrent user bookmark edits in Chrome.
+  - Added automatic TTL & count pruning (`pruneRestoreOpStorage`) for `cb_restore_op_*` session-restore checkpoints in `chrome.storage.session` / `chrome.storage.local`.
+  - Added `audible` and `favIconUrl` change detection in `chrome.tabs.onUpdated` so `Zzz Discard` and Auto-Sweep audio guards stay live immediately when tabs start or stop playing audio.
+  - Hardened Element Picker banner DOM creation (eliminated `innerHTML` and added `pagehide` cleanup), aligned `scanner.fetchPage` multi-pass script/entity stripping with the desktop scanner, and fixed popup toast timer cancellation and broken-favicon fallback.
+
 ## [0.8.4] - 2026-12-17
 
 ### Upgraded

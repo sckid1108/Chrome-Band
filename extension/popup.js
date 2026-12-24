@@ -10,6 +10,7 @@ let lastDebugSnapshot = null;
 let aiAvailability = { status: 'unavailable', detail: '' };
 let pendingStashOp = null;
 let pendingSessionOp = null;
+let feedbackTimer = null;
 
 function generatePopupOpId(prefix = 'op') {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -20,10 +21,17 @@ function generatePopupOpId(prefix = 'op') {
 
 function showFeedback(message, isError = false) {
   const el = $('feedback');
+  if (feedbackTimer) {
+    clearTimeout(feedbackTimer);
+    feedbackTimer = null;
+  }
   el.textContent = message;
   el.classList.remove('hidden', 'alert-success', 'alert-error');
   el.classList.add(isError ? 'alert-error' : 'alert-success');
-  setTimeout(() => el.classList.add('hidden'), 3000);
+  feedbackTimer = setTimeout(() => {
+    feedbackTimer = null;
+    el.classList.add('hidden');
+  }, 3000);
 }
 
 function setConnectionUI({ connected, port, token, hasToken }) {
@@ -105,8 +113,15 @@ async function loadPopup() {
   if (currentTab) {
     $('tabTitle').textContent = currentTab.title || 'Untitled';
     $('tabUrl').textContent = currentTab.url || '';
-    if (currentTab.favIconUrl) {
-      $('tabIcon').src = currentTab.favIconUrl;
+    const iconEl = $('tabIcon');
+    if (iconEl) {
+      iconEl.onerror = () => {
+        iconEl.onerror = null;
+        iconEl.src = 'icons/icon32.png';
+      };
+      if (currentTab.favIconUrl && /^https?:|^data:image\//i.test(currentTab.favIconUrl)) {
+        iconEl.src = currentTab.favIconUrl;
+      }
     }
     if (currentTab.groupId >= 0) {
       const grpBtn = $('saveGroupBtn');

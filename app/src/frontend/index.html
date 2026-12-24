@@ -15,7 +15,7 @@
       <div class="min-w-0">
         <div class="font-semibold text-sm leading-tight tracking-tight flex items-center gap-1.5">
           <span>Chrome-Band</span>
-          <span class="badge badge-ghost badge-xs font-mono opacity-65">v0.8.4</span>
+          <span class="badge badge-ghost badge-xs font-mono opacity-65">v0.8.5</span>
         </div>
         <button id="bridgeStatusBtn" class="text-[11px] opacity-75 hover:opacity-100 flex items-center gap-1.5 truncate cursor-pointer" title="Click to open Settings &amp; Chrome Extension pairing">
           <span id="bridgeDot" class="inline-block w-2 h-2 rounded-full bg-warning"></span>
@@ -418,6 +418,11 @@
           <div id="bookmarkQuarantineDetail" class="text-[11px] opacity-80 leading-relaxed"></div>
           <button id="confirmLargeRemovalBtn" type="button" class="btn btn-warning btn-xs" title="Allow the incoming Chrome bookmark tree to prune missing mirrored bookmarks">Confirm &amp; Sync Tree</button>
         </div>
+        <div id="legacyArchiveRow" class="hidden space-y-2">
+          <div class="font-semibold text-info">Legacy Unassigned Bookmarks Archived</div>
+          <div id="legacyArchiveDetail" class="text-[11px] opacity-80 leading-relaxed"></div>
+          <button id="claimLegacyBookmarksBtn" type="button" class="btn btn-info btn-xs" title="Restore archived pre-profile bookmark notes, tags, and snapshots into the currently paired Chrome profile">Claim into Current Profile</button>
+        </div>
         <div id="failedSyncOpsRow" class="hidden space-y-2">
           <div class="flex items-center justify-between gap-2">
             <div class="font-semibold text-error">Bookmark Sync Queue &amp; Review</div>
@@ -685,36 +690,6 @@
     <form method="dialog" class="modal-backdrop"><button>close</button></form>
   </dialog>
 
-  <!-- Styled Before/After Diff Modal -->
-  <dialog id="diffModal" class="modal">
-    <div class="modal-box max-w-sm p-4 space-y-3.5 border border-base-300 shadow-xl">
-      <div class="flex items-center justify-between gap-2">
-        <div class="min-w-0 space-y-0.5">
-          <h3 id="diffModalTitle" class="font-bold text-sm truncate">Page Updated</h3>
-          <div id="diffModalMeta" class="text-[11px] opacity-65 truncate"></div>
-        </div>
-        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close diff">✕</button></form>
-      </div>
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-[11px] opacity-70">Before / After Diff</span>
-        <button type="button" id="diffSummarizeBtn" class="btn btn-primary btn-soft btn-xs h-6 min-h-0 px-2" title="Distill these changed lines into a 1–3 sentence plain-English summary using Chrome Built-in Gemini Nano">✨ Summarize What Changed</button>
-      </div>
-      <div id="diffAiSummaryBox" class="hidden rounded-box bg-primary/10 border border-primary/30 p-3 space-y-1.5 text-xs">
-        <div class="text-[10px] font-semibold text-primary">✨ Local Change Summary (Gemini Nano)</div>
-        <div id="diffAiSummaryText" class="leading-relaxed whitespace-pre-line selectable"></div>
-      </div>
-      <div id="diffModalBody" class="space-y-2.5 max-h-72 overflow-y-auto band-scroll text-xs"></div>
-      <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300">
-        <button type="button" id="diffMarkSeenBtn" class="btn btn-outline btn-xs" title="Clear the unread update badge">✓ Mark Seen</button>
-        <div class="flex items-center gap-1.5">
-          <button type="button" id="diffConfigBtn" class="btn btn-ghost btn-xs" title="Edit watch settings for this URL">⚙ Watch</button>
-          <button type="button" id="diffOpenUrlBtn" class="btn btn-primary btn-xs" title="Open updated page in Chrome">Open</button>
-        </div>
-      </div>
-    </div>
-    <form method="dialog" class="modal-backdrop"><button>close</button></form>
-  </dialog>
-
   <!-- Styled 1-Click Snooze / Resurface Later Modal -->
   <dialog id="snoozeModal" class="modal">
     <div class="modal-box max-w-xs p-4 space-y-3.5 border border-base-300 shadow-xl">
@@ -756,42 +731,6 @@
       <div class="flex items-center justify-between pt-2.5 border-t border-base-300">
         <button type="button" id="clearSnoozeBtn" class="btn btn-ghost btn-xs text-error hidden" title="Cancel the active snooze timer">Clear Snooze</button>
         <button type="button" id="snoozeCancelBtn" class="btn btn-ghost btn-xs ml-auto" title="Close">Cancel</button>
-      </div>
-    </div>
-    <form method="dialog" class="modal-backdrop"><button>close</button></form>
-  </dialog>
-
-  <!-- Styled Offline Cached Reader & Snapshot Diff Modal -->
-  <dialog id="readerModal" class="modal">
-    <div class="modal-box max-w-md w-11/12 p-4 space-y-3 border border-base-300 shadow-xl flex flex-col max-h-[86vh]">
-      <div class="flex items-center justify-between gap-2 shrink-0">
-        <div class="min-w-0 space-y-0.5">
-          <h3 id="readerModalTitle" class="font-bold text-sm truncate">Offline Reader</h3>
-          <div id="readerModalMeta" class="text-[11px] opacity-65 truncate"></div>
-        </div>
-        <form method="dialog"><button class="btn btn-ghost btn-xs btn-circle" title="Close Reader">✕</button></form>
-      </div>
-
-      <div class="flex items-center justify-between gap-2 pb-2 border-b border-base-300 shrink-0">
-        <div class="join">
-          <button type="button" id="readerTabReadBtn" class="btn btn-xs btn-primary join-item" title="Read cached offline text snapshot">📖 Reader</button>
-          <button type="button" id="readerTabDiffBtn" class="btn btn-xs btn-ghost join-item" title="Compare saved snapshots over time">± Diff History</button>
-        </div>
-        <div class="flex items-center gap-1">
-          <button type="button" id="readerFontDecBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Decrease text size">A-</button>
-          <button type="button" id="readerFontIncBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Increase text size">A+</button>
-          <button type="button" id="readerRefreshSnapBtn" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Capture a fresh offline snapshot now">↻</button>
-        </div>
-      </div>
-
-      <div id="readerModalBody" class="flex-1 overflow-y-auto band-scroll space-y-3 min-h-[160px] pr-1"></div>
-
-      <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-base-300 shrink-0">
-        <button type="button" id="readerCopyBtn" class="btn btn-ghost btn-xs" title="Copy clean readable text to clipboard">📋 Copy</button>
-        <div class="flex items-center gap-1.5">
-          <button type="button" id="readerLivePreviewBtn" class="btn btn-outline btn-primary btn-xs" title="Open live webpage in a lightweight TinyJS child WebView2 window (bypasses iframe blocks &amp; frees RAM on close)">🌐 Live Preview</button>
-          <button type="button" id="readerOpenChromeBtn" class="btn btn-primary btn-xs" title="Open in Google Chrome">Chrome</button>
-        </div>
       </div>
     </div>
     <form method="dialog" class="modal-backdrop"><button>close</button></form>

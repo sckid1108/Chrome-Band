@@ -1,7 +1,7 @@
 // Chrome-Band Desktop Band UI Controller (Vanilla ES Module)
 // Note: Never declare a top-level `chrome` identifier on WebView2!
 
-import { esc, isScannerEntryBroken, renderChromeRamCard, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
+import { esc, isScannerEntryBroken, formatWindowTitleTelemetry, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
 import { SemanticEngine, buildFolderBreadcrumb, deriveShortFolderName } from './semantic.js';
 import { installZoomLock } from './zoom-lock.js';
 
@@ -68,6 +68,7 @@ const state = {
   unresolvedSyncCount: 0,
   syncQueueItems: [],
   bookmarkQuarantine: null,
+  hasLegacyBookmarkArchive: { exists: false, items: 0, folders: 0 },
   scannerMetrics: { overdueCount: 0, maxLatenessMs: 0, activeScans: 0 },
 };
 
@@ -427,7 +428,14 @@ function renderSubToolbar() {
     }
     const dupCount = (state.live.duplicateCanonicalUrls || []).length;
     const staleCount = state.staleTabCount || 0;
+    const discardableCount = (state.live.tabs || []).filter((t) => !t.active && !t.pinned && !t.audible && !t.discarded).length;
     bar.innerHTML = `
+      <button
+        data-action="freeze-inactive-tabs"
+        class="btn btn-xs btn-ghost"
+        ${discardableCount === 0 ? 'disabled' : ''}
+        title="${discardableCount > 0 ? `Discard ${discardableCount} inactive, non-pinned, non-audible Chrome tab(s) from memory (tabs stay in your tab bar and reload when clicked)` : 'No inactive unpinned tabs available to discard'}"
+      >Zzz Discard${discardableCount > 0 ? ` (${discardableCount})` : ''}</button>
       <button data-action="dedupe-live-tabs" class="btn btn-xs ${dupCount > 0 ? 'btn-warning btn-soft' : 'btn-ghost'}" ${dupCount === 0 ? 'disabled' : ''} title="Close duplicate non-pinned tabs across all open Chrome windows">
         Dedupe ${dupCount > 0 ? `(${dupCount})` : ''}
       </button>
@@ -622,6 +630,7 @@ async function drainRefreshQueue() {
       if (p.unresolvedSyncCount !== undefined) state.unresolvedSyncCount = p.unresolvedSyncCount;
       if (p.syncQueueItems !== undefined) state.syncQueueItems = p.syncQueueItems;
       if (p.bookmarkQuarantine !== undefined) state.bookmarkQuarantine = p.bookmarkQuarantine;
+      if (p.hasLegacyBookmarkArchive !== undefined) state.hasLegacyBookmarkArchive = p.hasLegacyBookmarkArchive;
       renderAll();
       if (state.settings.semantic?.enabled && semanticEngine.status === 'ready' && (p.inboxItems || p.bookmarkItems)) {
         semanticEngine.syncAndIndex(state).catch(() => {});
@@ -645,8 +654,9 @@ async function refreshScopes(scopes = ['all']) {
 let chromeRamPollTimer = null;
 let chromeRamBurstTimer = null;
 let chromeRamPollBusy = false;
+let lastWindowTitle = '';
 
-function updateChromeMemoryState(mem, { renderInPlace = true } = {}) {
+function updateChromeMemoryState(mem) {
   if (!mem) return;
   state.chromeMemory = mem;
   // M03 (Review v3): Exclude unavailable, zero-process, or partial samples from session peak calculations!
@@ -654,26 +664,25 @@ function updateChromeMemoryState(mem, { renderInPlace = true } = {}) {
   if (mem.available && mem.status === 'ok' && (mem.sampledCount || 0) > 0 && privGiB > state.chromeRamPeakGb) {
     state.chromeRamPeakGb = privGiB;
   }
-  if (renderInPlace && state.view === 'live') {
-    const existing = $('liveChromeRamCard');
-    const html = renderChromeRamCard(state.chromeMemory, state.live, state.chromeRamPeakGb);
-    if (existing && html) {
-      existing.outerHTML = html;
-    } else if (existing && !html) {
-      existing.remove();
-    } else if (!existing && html) {
-      renderContent();
+  const nextTitle = formatWindowTitleTelemetry(mem);
+  if (nextTitle !== lastWindowTitle) {
+    lastWindowTitle = nextTitle;
+    try {
+      tiny?.win?.setTitle?.(nextTitle)?.catch?.(() => {});
+    } catch {
+      // ignore if window API unavailable
     }
   }
 }
 
 async function pollChromeMemory({ force = false } = {}) {
   if (chromeRamPollBusy) return;
-  if (!force && (state.view !== 'live' || document.hidden)) return;
+  // Poll across all tabs whenever the window is visible so the native Windows title bar stays live!
+  if (!force && document.hidden) return;
   chromeRamPollBusy = true;
   try {
     const mem = await tiny.api.call('getChromeMemory', { force });
-    if (mem) updateChromeMemoryState(mem, { renderInPlace: true });
+    if (mem) updateChromeMemoryState(mem);
   } catch {
     // non-fatal telemetry failure
   } finally {
@@ -691,11 +700,15 @@ function schedulePostActionRamRefresh() {
 
 function startChromeMemoryPoller() {
   if (chromeRamPollTimer) return;
+  // Refresh shortly after boot so the initial CPU FILETIME delta populates immediately
+  setTimeout(() => {
+    pollChromeMemory({ force: true }).catch(() => {});
+  }, 1100);
   chromeRamPollTimer = setInterval(() => {
     pollChromeMemory({ force: false }).catch(() => {});
-  }, 5000);
+  }, 3500);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.view === 'live') {
+    if (!document.hidden) {
       pollChromeMemory({ force: true }).catch(() => {});
     }
   });
@@ -708,7 +721,7 @@ function applyBootstrapData(data) {
   state.customSounds = data.customSounds || [];
   state.staleTabCount = data.staleTabCount || 0;
   state.storageStats = data.storageStats || null;
-  if (data.chromeMemory) updateChromeMemoryState(data.chromeMemory, { renderInPlace: false });
+  if (data.chromeMemory) updateChromeMemoryState(data.chromeMemory);
   state.live = data.live;
   state.inboxItems = data.inboxItems;
   state.bookmarkItems = data.bookmarkItems;
@@ -724,6 +737,7 @@ function applyBootstrapData(data) {
   state.unresolvedSyncCount = data.unresolvedSyncCount || 0;
   state.syncQueueItems = data.syncQueueItems || [];
   state.bookmarkQuarantine = data.bookmarkQuarantine || null;
+  state.hasLegacyBookmarkArchive = data.hasLegacyBookmarkArchive || { exists: false, items: 0, folders: 0 };
   state.scannerMetrics = data.scannerMetrics || state.scannerMetrics;
 }
 
@@ -865,6 +879,7 @@ function openSettingsModal() {
 function renderSyncSafetyUI() {
   const conflict = state.live?.profileConflict || null;
   const quarantine = state.bookmarkQuarantine || null;
+  const legacyArchive = state.hasLegacyBookmarkArchive?.exists ? state.hasLegacyBookmarkArchive : null;
   const ops = Array.isArray(state.syncQueueItems) ? state.syncQueueItems : [];
   const reviewCnt = state.reviewSyncCount || ops.filter((o) => o.status === 'review').length;
   const failedCnt = state.failedSyncCount || ops.filter((o) => o.status === 'failed').length;
@@ -872,7 +887,7 @@ function renderSyncSafetyUI() {
   const pendingCnt = ops.filter((o) => o.status === 'pending').length;
   const hasQueueItems = ops.length > 0 || reviewCnt > 0 || failedCnt > 0 || uncertainCnt > 0 || pendingCnt > 0;
 
-  $('syncSafetyBox')?.classList.toggle('hidden', !conflict && !quarantine && !hasQueueItems);
+  $('syncSafetyBox')?.classList.toggle('hidden', !conflict && !quarantine && !legacyArchive && !hasQueueItems);
   $('profileConflictRow')?.classList.toggle('hidden', !conflict);
   if (conflict && $('profileConflictDetail')) {
     $('profileConflictDetail').textContent = `Paired profile ${conflict.existingProfileId} vs incoming ${conflict.incomingProfileId}. Resolve any remaining queue items below before confirming switch.`;
@@ -880,6 +895,10 @@ function renderSyncSafetyUI() {
   $('bookmarkQuarantineRow')?.classList.toggle('hidden', !quarantine);
   if (quarantine && $('bookmarkQuarantineDetail')) {
     $('bookmarkQuarantineDetail').textContent = `Incoming Chrome tree was missing ${quarantine.wouldDeleteCount} of ${quarantine.existingCount} mirrored bookmarks — pruning was paused to protect your data.`;
+  }
+  $('legacyArchiveRow')?.classList.toggle('hidden', !legacyArchive);
+  if (legacyArchive && $('legacyArchiveDetail')) {
+    $('legacyArchiveDetail').textContent = `${legacyArchive.items || 0} bookmark(s) and ${legacyArchive.folders || 0} folder(s) from before profile pairing were safely isolated to prevent cross-profile metadata leaks.`;
   }
   $('failedSyncOpsRow')?.classList.toggle('hidden', !hasQueueItems);
 
@@ -897,7 +916,7 @@ function renderSyncSafetyUI() {
   if ($('failedSyncOpsDetail')) {
     $('failedSyncOpsDetail').textContent =
       reviewCnt > 0
-        ? 'Items marked "review" require inspection and explicit dismissal before profile switching or retry.'
+        ? 'Items marked "review" require inspection and explicit association or dismissal before profile switching or retry.'
         : failedCnt > 0
           ? `${failedCnt} failed bookmark operation(s) can be retried or dismissed individually below.`
           : `${ops.length} queued bookmark operation(s) awaiting Chrome reconciliation.`;
@@ -920,6 +939,23 @@ function renderSyncSafetyUI() {
                 : 'badge-ghost';
         const target = op.payload?.title || op.payload?.url || (op.payload?.id ? `Chrome #${op.payload.id}` : op.localId || '(unbound)');
         const owner = op.ownerProfileId || '(unowned)';
+        const candidates =
+          op.status === 'review' && op.op === 'bookmarks.create' && Array.isArray(op.payload?.candidateMatches)
+            ? op.payload.candidateMatches
+            : [];
+        const candBtns = candidates
+          .slice(0, 3)
+          .map(
+            (c) => `<button
+              type="button"
+              data-associate-sync-id="${op.id}"
+              data-chrome-id="${esc(c.id)}"
+              class="btn btn-outline btn-primary btn-xs h-5 min-h-0 px-1.5 text-[10px]"
+              ${op.inFlight ? 'disabled' : ''}
+              title="Explicitly bind local ${esc(op.entityType || 'bookmark')} to Chrome #${esc(c.id)} (${esc(c.title || c.url || '')})"
+            >Link #${esc(c.id)}</button>`
+          )
+          .join('');
         return `
           <div class="rounded bg-base-100 border border-base-300 px-2 py-1.5 flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1 space-y-0.5">
@@ -930,6 +966,7 @@ function renderSyncSafetyUI() {
               </div>
               <div class="text-[11px] truncate font-medium" title="${esc(target)}">${esc(target)}</div>
               ${op.lastError ? `<div class="text-[10px] text-error/90 leading-snug">${esc(op.lastError)}</div>` : ''}
+              ${candBtns ? `<div class="flex items-center gap-1 flex-wrap pt-1">${candBtns}</div>` : ''}
             </div>
             <button
               type="button"
@@ -1095,196 +1132,6 @@ function toLocalDateTimeInputValue(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-let activeReaderData = null;
-let activeReaderTab = 'reader';
-let readerFontPx = 12;
-let readerSummarizing = false;
-let readerDiffSummary = '';
-let readerDiffSummarizing = false;
-
-function computeSimpleClientDiff(oldText, newText) {
-  const oldLines = String(oldText || '').split('\n').map((l) => l.trim()).filter(Boolean);
-  const newLines = String(newText || '').split('\n').map((l) => l.trim()).filter(Boolean);
-  const oldSet = new Set(oldLines);
-  const newSet = new Set(newLines);
-  return {
-    removed: oldLines.filter((l) => !newSet.has(l)).slice(0, 15).join('\n'),
-    added: newLines.filter((l) => !oldSet.has(l)).slice(0, 15).join('\n'),
-  };
-}
-
-function renderReaderAiCard(item) {
-  const aiPrefs = state.settings.ai || { summaryType: 'tldr', summaryLength: 'medium' };
-  const hasSummary = !!(item.summary && item.summary.trim());
-  const btnLabel = readerSummarizing
-    ? 'Summarizing…'
-    : hasSummary
-      ? '✨ Re-summarize'
-      : '✨ Summarize';
-
-  return `
-    <div class="rounded-box bg-primary/10 border border-primary/25 p-2.5 space-y-2">
-      <div class="flex items-center justify-between gap-1.5 flex-wrap">
-        <span class="text-[11px] font-semibold text-primary">✨ Local AI Summary</span>
-        <div class="flex items-center gap-1">
-          <select id="readerAiType" class="select select-xs select-bordered h-6 min-h-0 w-28 text-[11px]" title="Summary style — TL;DR: concise paragraph overview of the main takeaway; Key Points: bulleted list of the main facts &amp; highlights">
-            <option value="tldr" title="TL;DR (Too Long; Didn't Read): concise paragraph overview of the main takeaway" ${aiPrefs.summaryType === 'tldr' ? 'selected' : ''}>TL;DR</option>
-            <option value="key-points" title="Key Points: scannable bulleted list of the main facts &amp; highlights" ${aiPrefs.summaryType === 'key-points' ? 'selected' : ''}>Key Points</option>
-          </select>
-          <select id="readerAiLen" class="select select-xs select-bordered h-6 min-h-0 w-16 text-[11px]" title="Summary length (1 to 10 sentences)">
-            <option value="short" ${aiPrefs.summaryLength === 'short' ? 'selected' : ''}>1–3</option>
-            <option value="medium" ${aiPrefs.summaryLength === 'medium' ? 'selected' : ''}>4–6</option>
-            <option value="long" ${aiPrefs.summaryLength === 'long' ? 'selected' : ''}>7–10</option>
-          </select>
-          <button type="button" data-reader-action="summarize" class="btn btn-primary btn-xs h-6 min-h-0 px-2" ${readerSummarizing ? 'disabled' : ''} title="Generate or refresh a local 1–10 sentence summary via Chrome Built-in Gemini Nano">${btnLabel}</button>
-        </div>
-      </div>
-      ${
-        readerSummarizing
-          ? `<div class="text-xs opacity-75 italic">✨ Generating local summary via Chrome Built-in Gemini Nano…</div>`
-          : hasSummary
-            ? `<div class="text-xs leading-relaxed whitespace-pre-line selectable">${esc(item.summary)}</div>`
-            : `<div class="text-[11px] opacity-65">Click <strong>✨ Summarize</strong> to generate a local 1–10 sentence summary on-device.</div>`
-      }
-    </div>`;
-}
-
-function renderReaderModalBody() {
-  if (!activeReaderData) return;
-  const { item, snapshots } = activeReaderData;
-  const body = $('readerModalBody');
-  const readBtn = $('readerTabReadBtn');
-  const diffBtn = $('readerTabDiffBtn');
-
-  readBtn.className = `btn btn-xs join-item ${activeReaderTab === 'reader' ? 'btn-primary' : 'btn-ghost'}`;
-  diffBtn.className = `btn btn-xs join-item ${activeReaderTab === 'diff' ? 'btn-primary' : 'btn-ghost'}`;
-  diffBtn.textContent = `± Diff (${snapshots.length})`;
-
-  if (activeReaderTab === 'reader') {
-    const aiCard = renderReaderAiCard(item);
-    if (!snapshots || snapshots.length === 0) {
-      body.innerHTML = `
-        ${aiCard}
-        <div class="p-4 rounded-box bg-base-200 border border-base-300 text-center space-y-2 text-xs">
-          <div class="font-medium">No offline snapshot cached yet</div>
-          <p class="text-[11px] opacity-70">Click <strong>↻</strong> above to fetch &amp; archive a clean offline readable copy right now.</p>
-        </div>`;
-      return;
-    }
-    const latest = snapshots[0];
-    const isBroken = item.watch_status === 'error';
-    const banner = isBroken
-      ? `<div class="px-2.5 py-1.5 rounded-box bg-warning/15 border border-warning/30 text-[11px]">🛡 Live site reported an error — reading your local offline archive (${esc(new Date(latest.created_at).toLocaleString())})</div>`
-      : `<div class="px-2.5 py-1 rounded-box bg-base-200 border border-base-300 text-[10px] opacity-75">📦 Offline snapshot saved ${esc(new Date(latest.created_at).toLocaleString())}</div>`;
-
-    body.innerHTML = `
-      ${aiCard}
-      ${banner}
-      <div style="font-size:${readerFontPx}px" class="whitespace-pre-line leading-relaxed selectable text-base-content/90">${esc(latest.extracted_text)}</div>
-    `;
-    return;
-  }
-
-  const diffAiBlock = `
-    <div class="flex items-center justify-between gap-2">
-      <span class="text-[11px] opacity-70">Snapshot Diff</span>
-      <button type="button" data-reader-action="summarize-diff" class="btn btn-primary btn-soft btn-xs h-6 min-h-0 px-2" ${readerDiffSummarizing ? 'disabled' : ''} title="Summarize what changed between these snapshots using Chrome Built-in Gemini Nano">${readerDiffSummarizing ? 'Summarizing…' : '✨ Summarize What Changed'}</button>
-    </div>
-    ${
-      readerDiffSummary
-        ? `<div class="rounded-box bg-primary/10 border border-primary/30 p-2.5 space-y-1 text-xs">
-             <div class="text-[10px] font-semibold text-primary">✨ Local Change Summary</div>
-             <div class="leading-relaxed whitespace-pre-line selectable">${esc(readerDiffSummary)}</div>
-           </div>`
-        : ''
-    }`;
-
-  // Diff History tab
-  if (!snapshots || snapshots.length < 2) {
-    if (item.last_diff_old || item.last_diff_new) {
-      body.innerHTML = `
-        ${diffAiBlock}
-        <div class="p-2.5 rounded-box bg-error/10 border border-error/25 space-y-1">
-          <div class="font-semibold text-error text-[11px]">− Previous</div>
-          <pre class="font-mono text-[11px] whitespace-pre-wrap break-words selectable">${esc(item.last_diff_old || '(none)')}</pre>
-        </div>
-        <div class="p-2.5 rounded-box bg-success/10 border border-success/25 space-y-1">
-          <div class="font-semibold text-success text-[11px]">+ Updated</div>
-          <pre class="font-mono text-[11px] whitespace-pre-wrap break-words selectable">${esc(item.last_diff_new || '(none)')}</pre>
-        </div>`;
-    } else {
-      body.innerHTML = `<div class="p-4 rounded-box bg-base-200 border border-base-300 text-center text-xs opacity-70">Need at least 2 snapshots to compare changes. Click <strong>↻</strong> later or watch this link in Scanner.</div>`;
-    }
-    return;
-  }
-
-  const newest = snapshots[0];
-  const prev = snapshots[1];
-  const diff = computeSimpleClientDiff(prev.extracted_text, newest.extracted_text);
-  body.innerHTML = `
-    ${diffAiBlock}
-    <div class="text-[11px] opacity-70">Comparing <strong>${esc(new Date(newest.created_at).toLocaleString())}</strong> vs <strong>${esc(new Date(prev.created_at).toLocaleString())}</strong></div>
-    <div class="p-2.5 rounded-box bg-error/10 border border-error/25 space-y-1">
-      <div class="font-semibold text-error text-[11px]">− Removed Lines</div>
-      <pre class="font-mono text-[11px] whitespace-pre-wrap break-words selectable">${esc(diff.removed || '(no removed lines)')}</pre>
-    </div>
-    <div class="p-2.5 rounded-box bg-success/10 border border-success/25 space-y-1">
-      <div class="font-semibold text-success text-[11px]">+ Added Lines</div>
-      <pre class="font-mono text-[11px] whitespace-pre-wrap break-words selectable">${esc(diff.added || '(no added lines)')}</pre>
-    </div>
-  `;
-}
-
-async function runReaderSummarize() {
-  if (!activeReaderData?.item?.id || readerSummarizing) return;
-  readerSummarizing = true;
-  const type = $('readerAiType')?.value || state.settings.ai?.summaryType || 'tldr';
-  const length = $('readerAiLen')?.value || state.settings.ai?.summaryLength || 'medium';
-  renderReaderModalBody();
-  try {
-    const res = await tiny.api.call('summarizeItem', {
-      itemId: activeReaderData.item.id,
-      type,
-      length,
-    });
-    activeReaderData.item.summary = res.summary || '';
-    showToast('Local AI summary saved!');
-    await refreshBootstrap();
-  } catch (err) {
-    showToast(String(err?.message || err), 'error');
-  } finally {
-    readerSummarizing = false;
-    renderReaderModalBody();
-  }
-}
-
-async function runReaderDiffSummarize() {
-  if (!activeReaderData?.item?.id || readerDiffSummarizing) return;
-  const { item, snapshots } = activeReaderData;
-  let oldText = item.last_diff_old || '';
-  let newText = item.last_diff_new || '';
-  if (snapshots && snapshots.length >= 2) {
-    const diff = computeSimpleClientDiff(snapshots[1].extracted_text, snapshots[0].extracted_text);
-    oldText = diff.removed || snapshots[1].extracted_text.slice(0, 3000);
-    newText = diff.added || snapshots[0].extracted_text.slice(0, 3000);
-  }
-  readerDiffSummarizing = true;
-  renderReaderModalBody();
-  try {
-    const res = await tiny.api.call('summarizeDiff', {
-      itemId: item.id,
-      oldText,
-      newText,
-    });
-    readerDiffSummary = res.summary || '';
-  } catch (err) {
-    showToast(String(err?.message || err), 'error');
-  } finally {
-    readerDiffSummarizing = false;
-    renderReaderModalBody();
-  }
-}
-
 async function openReaderModal(itemId, initialTab = 'reader', { autoSummarize = false } = {}) {
   try {
     await tiny.api.call('openReaderWindow', {
@@ -1312,7 +1159,6 @@ function openSnoozeModal(itemId) {
   $('snoozeModal').showModal();
 }
 
-let activeDiffEntry = null;
 async function openDiffModal(itemId) {
   try {
     await tiny.api.call('openReaderWindow', {
@@ -1775,68 +1621,6 @@ $('semanticThresholdRange')?.addEventListener('change', async (ev) => {
   state.settings.semantic = res;
   if ($('semanticThresholdReadout')) $('semanticThresholdReadout').textContent = `${res.threshold}%`;
   showToast(`Auto-File threshold set to ${res.threshold}%`);
-});
-
-// ── Offline Reader Modal Handlers ────────────────────────────────────────────
-
-$('readerModalBody')?.addEventListener('click', (ev) => {
-  const btn = ev.target.closest('[data-reader-action]');
-  if (!btn) return;
-  if (btn.dataset.readerAction === 'summarize') {
-    runReaderSummarize();
-  } else if (btn.dataset.readerAction === 'summarize-diff') {
-    runReaderDiffSummarize();
-  }
-});
-
-$('readerTabReadBtn')?.addEventListener('click', () => { activeReaderTab = 'reader'; renderReaderModalBody(); });
-$('readerTabDiffBtn')?.addEventListener('click', () => { activeReaderTab = 'diff'; renderReaderModalBody(); });
-$('readerFontDecBtn')?.addEventListener('click', () => { readerFontPx = Math.max(11, readerFontPx - 1); renderReaderModalBody(); });
-$('readerFontIncBtn')?.addEventListener('click', () => { readerFontPx = Math.min(18, readerFontPx + 1); renderReaderModalBody(); });
-
-$('readerRefreshSnapBtn')?.addEventListener('click', async () => {
-  if (!activeReaderData?.item?.id) return;
-  showToast('Refreshing offline snapshot…', 'warning');
-  try {
-    const cap = await tiny.api.call('captureItemSnapshot', { itemId: activeReaderData.item.id });
-    activeReaderData.snapshots = cap.snapshots || [];
-    $('readerModalMeta').textContent = `${activeReaderData.item.domain || activeReaderData.item.url} · ${activeReaderData.snapshots.length} snapshot(s)`;
-    renderReaderModalBody();
-    showToast(cap.changed ? 'Fresh snapshot archived!' : 'Snapshot already up to date');
-  } catch (err) {
-    showToast(`Refresh failed: ${err?.message || err}`, 'error');
-  }
-});
-
-$('readerCopyBtn')?.addEventListener('click', async () => {
-  const txt = activeReaderData?.snapshots?.[0]?.extracted_text;
-  if (!txt) {
-    showToast('No snapshot text to copy', 'warning');
-    return;
-  }
-  try {
-    await navigator.clipboard.writeText(txt);
-    showToast('Copied readable snapshot text');
-  } catch {
-    showToast('Clipboard unavailable', 'error');
-  }
-});
-
-$('readerLivePreviewBtn')?.addEventListener('click', async () => {
-  if (!activeReaderData?.item?.url) return;
-  try {
-    await tiny.api.call('openLivePreview', {
-      url: activeReaderData.item.url,
-      title: activeReaderData.item.title,
-    });
-  } catch (err) {
-    showToast(String(err?.message || err), 'error');
-  }
-});
-
-$('readerOpenChromeBtn')?.addEventListener('click', async () => {
-  if (!activeReaderData?.item?.url) return;
-  await tiny.api.call('openUrlInChrome', { url: activeReaderData.item.url });
 });
 
 // ── Inbox Folder Picker Modal (Live "Add to Inbox Folder…" & Inbox "Move to…") ─
@@ -2508,52 +2292,6 @@ $('watchForm')?.addEventListener('submit', async (ev) => {
     await refreshBootstrap();
   } catch (err) {
     showToast(String(err?.message || err), 'error');
-  }
-});
-
-$('diffMarkSeenBtn')?.addEventListener('click', async () => {
-  if (!activeDiffEntry) return;
-  await tiny.api.call('markWatchSeen', { itemId: activeDiffEntry.id });
-  $('diffModal').close();
-  showToast('Marked as seen');
-  await refreshBootstrap();
-});
-
-$('diffConfigBtn')?.addEventListener('click', () => {
-  if (!activeDiffEntry) return;
-  const id = activeDiffEntry.id;
-  $('diffModal').close();
-  openWatchModal(id);
-});
-
-$('diffOpenUrlBtn')?.addEventListener('click', async () => {
-  if (!activeDiffEntry) return;
-  await tiny.api.call('openUrlInChrome', { url: activeDiffEntry.url });
-  await tiny.api.call('markWatchSeen', { itemId: activeDiffEntry.id });
-  $('diffModal').close();
-  await refreshBootstrap();
-});
-
-$('diffSummarizeBtn')?.addEventListener('click', async () => {
-  if (!activeDiffEntry) return;
-  const btn = $('diffSummarizeBtn');
-  const box = $('diffAiSummaryBox');
-  const txt = $('diffAiSummaryText');
-  btn.disabled = true;
-  btn.textContent = 'Summarizing…';
-  try {
-    const res = await tiny.api.call('summarizeDiff', {
-      itemId: activeDiffEntry.id,
-      oldText: activeDiffEntry.last_diff_old || '',
-      newText: activeDiffEntry.last_diff_new || '',
-    });
-    if (txt) txt.textContent = res.summary || '';
-    box?.classList.remove('hidden');
-  } catch (err) {
-    showToast(String(err?.message || err), 'error');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '✨ Summarize What Changed';
   }
 });
 
@@ -3719,7 +3457,53 @@ $('refreshSyncQueueBtn')?.addEventListener('click', async () => {
   }
 });
 
+$('claimLegacyBookmarksBtn')?.addEventListener('click', async () => {
+  const ok = await uiConfirm({
+    title: 'Claim Legacy Bookmarks?',
+    detail: 'Restores the isolated pre-profile bookmark notes, tags, watches, and snapshots into your currently paired Chrome profile.',
+    okLabel: 'Claim Bookmarks',
+    variant: 'primary',
+  });
+  if (!ok) return;
+  try {
+    const res = await tiny.api.call('claimLegacyBookmarkArchive', {});
+    showToast(`Claimed ${res?.restoredItems || 0} bookmark(s) and ${res?.restoredFolders || 0} folder(s)`);
+    await refreshBootstrap();
+    renderSyncSafetyUI();
+  } catch (err) {
+    showToast(String(err?.message || err), 'error');
+  }
+});
+
 $('syncQueueList')?.addEventListener('click', async (ev) => {
+  const assocBtn = ev.target.closest('[data-associate-sync-id]');
+  if (assocBtn) {
+    const opId = Number(assocBtn.dataset.associateSyncId);
+    const chromeId = String(assocBtn.dataset.chromeId || '').trim();
+    const op = (state.syncQueueItems || []).find((o) => o.id === opId);
+    if (!op || !chromeId) return;
+    const ok = await uiConfirm({
+      title: `Link to Chrome #${chromeId}?`,
+      detail: `Explicitly associates this local ${op.entityType || 'bookmark'} ("${op.payload?.title || op.payload?.url || op.localId}") with Chrome ID #${chromeId} and records an audit log entry.`,
+      okLabel: `Link #${chromeId}`,
+      variant: 'primary',
+    });
+    if (!ok) return;
+    try {
+      await tiny.api.call('confirmUncertainCreateAssociation', {
+        id: opId,
+        chromeBookmarkId: chromeId,
+        reason: `Explicitly linked to Chrome #${chromeId} in Settings`,
+      });
+      showToast(`Associated with Chrome #${chromeId}`);
+      await refreshSyncQueueInSettings();
+      await refreshBootstrap();
+    } catch (err) {
+      showToast(String(err?.message || err), 'error');
+    }
+    return;
+  }
+
   const btn = ev.target.closest('[data-dismiss-sync-id]');
   if (!btn) return;
   const opId = Number(btn.dataset.dismissSyncId);
