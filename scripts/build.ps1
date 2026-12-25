@@ -27,6 +27,26 @@ function Assert-PathWithinRoot([string]$CandidatePath, [string]$RootDir) {
   }
 }
 
+# 0. Verify version consistency across package.json, app/tinyjs.json, and extension/manifest.json (L04)
+if (-not $StageDistDir) {
+  $pkgVer = (Get-Content -Path (Join-Path $repoRoot 'package.json') -Raw | ConvertFrom-Json).version
+  $appVer = (Get-Content -Path (Join-Path $appDir 'tinyjs.json') -Raw | ConvertFrom-Json).version
+  $extVer = (Get-Content -Path (Join-Path $repoRoot 'extension\manifest.json') -Raw | ConvertFrom-Json).version
+  if (($pkgVer -ne $appVer) -or ($pkgVer -ne $extVer)) {
+    throw "Version mismatch across manifests: package.json=$pkgVer, app/tinyjs.json=$appVer, extension/manifest.json=$extVer"
+  }
+  if ($Mode -eq 'release' -and $env:CHROME_BAND_SKIP_TESTS -ne '1') {
+    Write-Host "==> Running regression test suite before release build (M13)..."
+    Push-Location $repoRoot
+    try {
+      node scripts/test-review-fixes.mjs
+      Assert-ExitZero 'node scripts/test-review-fixes.mjs'
+    } finally {
+      Pop-Location
+    }
+  }
+}
+
 # 1. Compile CSS first (fail fast before touching any binaries or staging!)
 if (-not $SkipCss -and -not $StageDistDir) {
   Write-Host "==> Building CSS bundles ($Mode)..."

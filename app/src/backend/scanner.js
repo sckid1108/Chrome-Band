@@ -2,7 +2,7 @@
 // 3-tier fetch pipeline: RSS/Atom auto-discovery -> Readability text extraction ->
 // CSS selector / Chrome-extension auth fallback, plus trigger conditions & line diffing.
 
-import { extractDomain, isStorableUrl, classifyLaunchUrl } from './url.js';
+import { extractDomain, isStorableUrl, classifyLaunchUrl, isPrivateHostname } from './url.js';
 
 const MAX_FETCH_BODY_BYTES = 2 * 1024 * 1024; // 2 MB cap per page fetch (R09)
 const SCAN_QUEUE_CONCURRENCY = 4;
@@ -210,7 +210,11 @@ export function extractBySimpleSelector(html, selector) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
 
-  // Take the right-most simple token (e.g. `#price-box .sale-price` -> `.sale-price` or `#price-box`)
+  // H08 (Review v5): Only a lone #id / .class / tag / tag.class is safe without a real DOM;
+  // chained or complex selectors must use Chrome/Offscreen DOMParser and never match an unrelated tag!
+  if (!/^(?:#[\w-]+|[a-z][a-z0-9-]*(?:\.[\w-]+)?|\.[\w-]+)$/i.test(cleanSel)) return '';
+
+  // Take the right-most simple token (e.g. `#price-box` or `span.sale-price`)
   const parts = cleanSel.split(/\s+/).filter(Boolean);
   const target = parts[parts.length - 1];
 
@@ -569,8 +573,17 @@ export class UrlScanner {
             extractedText = extRes.text;
             httpStatus = extRes.status || 200;
             sourceType = hasSelector ? `selector-${extRes.via || 'chrome'}` : `chrome-${extRes.via || 'fetch'}`;
-            healthDetail = extRes.via === 'open-tab' ? '200 OK (Chrome Tab)' : '200 OK (Chrome Session)';
-          } else if (hasSelector && extRes?.selectorMatched === false && extRes?.via === 'open-tab') {
+            healthDetail =
+              extRes.via === 'open-tab'
+                ? '200 OK (Chrome Tab)'
+                : extRes.via === 'offscreen-dom'
+                  ? '200 OK (Offscreen DOM)'
+                  : '200 OK (Chrome Session)';
+          } else if (
+            hasSelector &&
+            extRes?.selectorMatched === false &&
+            (extRes?.via === 'open-tab' || extRes?.via === 'offscreen-dom')
+          ) {
             // H07 + M01: Selector explicitly failed to match in live DOM — do NOT fall back to full page text,
             // and guard write against stale URL/watch revision!
             const msg = `Selector not found: ${entry.css_selector}`;
@@ -586,7 +599,8 @@ export class UrlScanner {
 
       // Mode 2: Direct backend fetch (RSS/Atom auto-discovery or HTML Readability/Selector)
       if (!extractedText) {
-        if (entry.fetch_mode === 'auto' && entry.feed_url) {
+        const isExplicitFeedMode = entry.fetch_mode === 'rss' || entry.fetch_mode === 'feed';
+        if ((entry.fetch_mode === 'auto' || isExplicitFeedMode) && entry.feed_url) {
           if (background && this.isOfflineMode()) {
             return { itemId, skipped: true, skippedOffline: true };
           }
@@ -599,6 +613,18 @@ export class UrlScanner {
               httpStatus = fRes.status;
               healthDetail = `${fRes.status} OK (RSS)`;
             }
+          } else if (isExplicitFeedMode) {
+            httpStatus = fRes.status;
+            healthDetail = `HTTP ${fRes.status} ${fRes.statusText || 'Error'}`.trim();
+            const wRes = this.db.recordWatchCheck(itemId, {
+              httpStatus,
+              healthDetail,
+              nextWatchStatus: 'error',
+              ...completionGuard,
+            });
+            if (!wRes?.committed) return { itemId, skipped: true, staleUrlRevision: true };
+            this.onDataChange('scanner');
+            return { itemId, error: healthDetail, httpStatus };
           }
         }
 
@@ -645,7 +671,18 @@ export class UrlScanner {
             // Try RSS/Atom auto-discovery on first check in 'auto' mode
             if (entry.fetch_mode === 'auto' && !entry.feed_url) {
               const foundFeed = discoverFeedUrl(rawText, url);
-              if (foundFeed && !(background && this.isOfflineMode())) {
+              let allowDiscoveredFeed = !!foundFeed;
+              // L03 (Review v5): Never follow a public page's discovered feed onto a private/local-network host!
+              if (allowDiscoveredFeed) {
+                try {
+                  const pagePrivate = isPrivateHostname(new URL(url).hostname);
+                  const feedPrivate = isPrivateHostname(new URL(foundFeed).hostname);
+                  if (!pagePrivate && feedPrivate) allowDiscoveredFeed = false;
+                } catch {
+                  allowDiscoveredFeed = false;
+                }
+              }
+              if (allowDiscoveredFeed && !(background && this.isOfflineMode())) {
                 try {
                   const feedRes = await fetchTextWithLimits(foundFeed, {}, { timeoutMs: 6000, signal: bgSignal });
                   if (feedRes.ok) {
@@ -705,13 +742,13 @@ export class UrlScanner {
         : extractedText;
     const contentHash = fnv1aHash(normalizedText);
 
-    // R06 + H07: Compare strictly against independent watch_baselines keyed by URL, revision, config & sourceType!
+    // R06 + H07 + H09: Compare strictly against independent watch_baselines keyed by (item_id, config_key)!
     const effectiveEntry = { ...entry, feed_url: discoveredFeed || entry.feed_url || '' };
     const configKey = buildWatchConfigKey(effectiveEntry, sourceType);
-    const prevBase = this.db.getWatchBaseline(itemId);
+    const prevBase = this.db.getWatchBaseline(itemId, configKey);
 
-    // First baseline capture (or extraction config / source changed): commit baseline without firing false alert
-    if (!prevBase || prevBase.config_key !== configKey) {
+    // First baseline capture for this source/config: commit baseline without firing false alert
+    if (!prevBase) {
       const cRes = this.db.commitWatchScanResult(itemId, {
         configKey,
         contentHash,
@@ -1105,12 +1142,6 @@ export class UrlScanner {
 
     for (const item of due) {
       this.db.clearItemSnooze(item.id);
-      this.db.recordWatchCheck(item.id, {
-        changed: true,
-        diffOld: 'Snoozed reminder',
-        diffNew: `⏰ Snooze timer reached for "${item.title}"`,
-        healthDetail: 'Reminder due',
-      });
       this.db.setItemWatchStatus(item.id, 'updated');
       resurfaced++;
 
@@ -1205,6 +1236,7 @@ export class UrlScanner {
         favIconUrl: t.favIconUrl || '',
         folderId: cfg.folderId || null,
         note: `Auto-swept after ${Math.round((nowMs - t.lastAccessed) / 3600000)}h untouched`,
+        keepFiled: true,
       });
       expectedTabs.push({
         id: t.id,

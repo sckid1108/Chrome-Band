@@ -36,20 +36,19 @@ function extractHostFromUrl(domainOrUrl) {
 }
 
 export function renderFavicon(favIconUrl, domain = '', bridgePort = 47821) {
-  const host = extractHostFromUrl(domain);
+  const host = extractHostFromUrl(domain || favIconUrl);
   const letter = (host || '?').replace(/^[^a-z0-9]/i, '')[0] || '?';
   const fallbackSpan = `<span style="display:none" class="w-4 h-4 rounded-sm shrink-0 bg-base-300 text-[9px] font-bold items-center justify-center uppercase opacity-75">${esc(letter)}</span>`;
+
+  // M07 (Review v5): Allow inline data: icons, and route all network favicons strictly through local /favicon
+  // so Offline Mode and private-host protections are enforced everywhere with zero direct remote <img src>!
+  if (favIconUrl && /^data:image\//i.test(favIconUrl)) {
+    return `<img src="${esc(favIconUrl)}" alt="" class="w-4 h-4 rounded-sm shrink-0 bg-base-300 object-contain" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />${fallbackSpan}`;
+  }
 
   const proxyUrl = host && /^[a-z0-9.-]+$/.test(host)
     ? `http://127.0.0.1:${bridgePort}/favicon?domain=${encodeURIComponent(host)}`
     : '';
-
-  if (favIconUrl && /^https?:|^data:image\//i.test(favIconUrl)) {
-    const onErr = proxyUrl
-      ? `if(!this.dataset.fb){this.dataset.fb='1';this.src='${esc(proxyUrl)}';}else{this.style.display='none';this.nextElementSibling.style.display='flex';}`
-      : `this.style.display='none';this.nextElementSibling.style.display='flex';`;
-    return `<img src="${esc(favIconUrl)}" alt="" class="w-4 h-4 rounded-sm shrink-0 bg-base-300 object-contain" loading="lazy" onerror="${onErr}" />${fallbackSpan}`;
-  }
 
   if (proxyUrl) {
     return `<img src="${esc(proxyUrl)}" alt="" class="w-4 h-4 rounded-sm shrink-0 bg-base-300 object-contain" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />${fallbackSpan}`;
@@ -101,21 +100,29 @@ const GROUP_COLOR_MAP = {
   grey: 'badge-ghost',
 };
 
-export function formatMemoryGiB(gibValue) {
-  const n = Number(gibValue);
-  if (!Number.isFinite(n) || n < 0) return '0.00 GiB';
-  return `${n.toFixed(2)} GiB`;
-}
+const MAX_SEARCH_ROWS = 300;
 
-export function formatMemoryGb(gbValue) {
-  return formatMemoryGiB(gbValue);
-}
-
-export function classifyChromeRamLevel(gbValue) {
-  const n = Number(gbValue) || 0;
-  if (n >= 6.0) return 'high';
-  if (n >= 3.0) return 'med';
-  return 'ok';
+// M11 (Review v5): Truthful tab-close suffix derived from actual closedCount / closeResult (never guessed from closeAfter!)
+export function formatTabCloseOutcome({
+  closeRequested = true,
+  requestedCount = 1,
+  closeResult = null,
+  closedCount = null,
+} = {}) {
+  if (!closeRequested) return '(kept open)';
+  const total = Math.max(0, Number(requestedCount) || 0);
+  if (total === 0) return '';
+  let actual = 0;
+  if (typeof closedCount === 'number' && Number.isFinite(closedCount)) {
+    actual = closedCount;
+  } else if (Array.isArray(closeResult?.closedTabIds)) {
+    actual = closeResult.closedTabIds.length;
+  } else if (typeof closeResult?.closed === 'number' && Number.isFinite(closeResult.closed)) {
+    actual = closeResult.closed;
+  }
+  if (actual >= total) return '& closed';
+  if (actual > 0) return `(closed ${actual} of ${total})`;
+  return total === 1 ? '(tab stayed open)' : '(tabs stayed open)';
 }
 
 // Formats live Chrome RAM + CPU % + System Physical RAM for the native Windows title bar.
@@ -144,96 +151,6 @@ export function formatWindowTitleTelemetry(chromeMemory, baseTitle = 'Chrome-Ban
   return parts.length > 0 ? `${baseTitle} — ${parts.join(' · ')}` : baseTitle;
 }
 
-export function renderChromeRamCard(chromeMemory, live, ramPeakGb = 0) {
-  if (!chromeMemory?.available) return '';
-  const status = String(chromeMemory.status || 'ok');
-  const privGiB = Number(chromeMemory.privateGiB ?? chromeMemory.gb) || 0;
-  const wsGiB = Number(chromeMemory.workingSetGiB ?? chromeMemory.workingSetGb) || 0;
-  const sysGiB = Number(chromeMemory.totalSystemGiB ?? chromeMemory.totalSystemGb) || 0;
-  const wsPct = Number(chromeMemory.workingSetPercentOfSystem ?? chromeMemory.percentOfSystem) || 0;
-  const sampled = Number(chromeMemory.sampledCount ?? chromeMemory.processCount) || 0;
-  const matched = Number(chromeMemory.matchedCount ?? sampled) || 0;
-  const failed = Number(chromeMemory.failedCount) || 0;
-  const lvl = classifyChromeRamLevel(privGiB);
-
-  const badgeCls =
-    lvl === 'high'
-      ? 'bg-error/15 text-error'
-      : lvl === 'med'
-        ? 'bg-warning/15 text-warning'
-        : 'bg-success/15 text-success';
-  const valCls =
-    lvl === 'high' ? 'text-error' : lvl === 'med' ? 'text-warning' : 'text-success';
-  const barCls =
-    lvl === 'high' ? 'bg-error' : lvl === 'med' ? 'bg-warning' : 'bg-success';
-
-  const allTabs = live?.tabs || [];
-  const frozenCount = allTabs.filter((t) => t.discarded).length;
-  const activeCount = Math.max(0, allTabs.length - frozenCount);
-  const discardableCount = allTabs.filter((t) => !t.active && !t.pinned && !t.audible && !t.discarded).length;
-
-  const isCompleteSample = status === 'ok' && sampled > 0;
-  const deltaVsPeak = isCompleteSample ? Math.max(0, (Number(ramPeakGb) || 0) - privGiB) : 0;
-  const deltaBadge =
-    deltaVsPeak >= 0.05
-      ? `<span class="badge badge-xs badge-success badge-soft font-mono tabular-nums" title="Change since session peak (${formatMemoryGiB(ramPeakGb)}) across all Chrome processes">-${formatMemoryGiB(deltaVsPeak)} vs peak</span>`
-      : status === 'partial'
-        ? `<span class="badge badge-xs badge-warning badge-soft" title="Read ${sampled} of ${matched} chrome.exe processes (${failed} inaccessible)">Partial</span>`
-        : '';
-
-  const barWidth = Math.max(sampled > 0 ? 4 : 0, Math.min(100, wsPct));
-  const procText =
-    status === 'partial'
-      ? `${sampled}/${matched} procs`
-      : `${sampled} proc${sampled === 1 ? '' : 's'}`;
-  const sysLabel = sysGiB > 0 ? `WS ${formatMemoryGiB(wsGiB)} / ${Math.round(sysGiB)} GiB` : `WS ${formatMemoryGiB(wsGiB)}`;
-  const tooltip = [
-    `Chrome Private Commit: ${formatMemoryGiB(privGiB)} (${sampled}/${matched} chrome.exe processes)`,
-    `Working Set (incl. shared DLLs): ${formatMemoryGiB(wsGiB)}`,
-    sysGiB > 0 ? `Installed Physical RAM: ${sysGiB.toFixed(1)} GiB (Working Set ${wsPct.toFixed(1)}%)` : '',
-    failed > 0 ? `${failed} process(es) could not be queried` : '',
-    'Units are binary GiB (2^30 bytes), measured locally via Windows kernel32.',
-  ]
-    .filter(Boolean)
-    .join(' · ');
-
-  return `
-    <section id="liveChromeRamCard" class="card bg-base-100 border border-base-300 shadow-xs" title="${esc(tooltip)}">
-      <div class="px-2.5 py-2 flex flex-col gap-1.5">
-        <div class="flex items-center justify-between gap-1.5">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span class="w-6 h-6 rounded-md inline-flex items-center justify-center shrink-0 ${badgeCls}" aria-hidden="true">
-              <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h15A1.5 1.5 0 0 1 21 8.5v7a1.5 1.5 0 0 1-1.5 1.5h-5.8a1 1 0 0 1-.8-.4l-.4-.6a.6.6 0 0 0-1 0l-.4.6a1 1 0 0 1-.8.4H4.5A1.5 1.5 0 0 1 3 15.5v-7Z" />
-                <rect x="6" y="10" width="2.8" height="3.6" rx="0.4" fill="currentColor" stroke="none" />
-                <rect x="10.6" y="10" width="2.8" height="3.6" rx="0.4" fill="currentColor" stroke="none" />
-                <rect x="15.2" y="10" width="2.8" height="3.6" rx="0.4" fill="currentColor" stroke="none" />
-                <path d="M6 17v2.4M8.5 17v2.4M15.5 17v2.4M18 17v2.4" />
-              </svg>
-            </span>
-            <span class="text-[11px] font-semibold opacity-65 shrink-0">Chrome RAM</span>
-            <span class="text-sm font-extrabold font-mono tabular-nums tracking-tight ${valCls}">${esc(formatMemoryGiB(privGiB))}</span>
-            ${deltaBadge}
-          </div>
-          <button
-            type="button"
-            data-action="freeze-inactive-tabs"
-            class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5 text-[11px] shrink-0"
-            ${discardableCount === 0 ? 'disabled' : ''}
-            title="${discardableCount > 0 ? `Discard ${discardableCount} inactive, non-pinned, non-audible Chrome tab(s) from memory (tabs stay in your tab bar and reload when clicked)` : 'No inactive unpinned tabs available to discard'}"
-          >Zzz Discard${discardableCount > 0 ? ` (${discardableCount})` : ''}</button>
-        </div>
-        <div class="w-full h-1.5 rounded-full bg-base-200 overflow-hidden">
-          <div class="h-full rounded-full transition-all duration-200 ${barCls}" style="width:${barWidth.toFixed(1)}%"></div>
-        </div>
-        <div class="flex items-center justify-between gap-2 text-[10px] opacity-60 font-mono tabular-nums">
-          <span class="truncate">${esc(procText)} · ${esc(sysLabel)}</span>
-          <span class="shrink-0">${frozenCount} discarded · ${activeCount} active</span>
-        </div>
-      </div>
-    </section>`;
-}
-
 export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx = {}) {
   if (!live?.connected) {
     return `
@@ -252,6 +169,7 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
   const q = (search || '').trim().toLowerCase();
   const liveScores = semanticCtx?.liveScores instanceof Map ? semanticCtx.liveScores : null;
   const liveSuggestions = semanticCtx?.liveSuggestions instanceof Map ? semanticCtx.liveSuggestions : null;
+  const selectedTabIds = semanticCtx?.selectedTabIds instanceof Set ? semanticCtx.selectedTabIds : new Set();
 
   const tabs = (live.tabs || []).filter((t) => {
     if (!q) return true;
@@ -282,8 +200,11 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
   return Array.from(byWin.entries())
     .map(([winId, winTabs]) => {
       winIdx++;
+      const winAllSelected = winTabs.length > 0 && winTabs.every((t) => selectedTabIds.has(t.id));
+      const winSomeSelected = !winAllSelected && winTabs.some((t) => selectedTabIds.has(t.id));
       const rows = winTabs
         .map((t) => {
+          const isSelected = selectedTabIds.has(t.id);
           const grpBadge = t.groupTitle
             ? `<span class="badge badge-xs ${GROUP_COLOR_MAP[t.groupColor] || 'badge-ghost'}">${esc(t.groupTitle)}</span>`
             : '';
@@ -305,6 +226,12 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
                </div>`
             : '';
 
+          const rowToneCls = isSelected
+            ? 'bg-primary/15 border-primary/45 ring-1 ring-primary/25'
+            : t.active
+              ? 'bg-primary/10 border-primary/25'
+              : 'border-transparent hover:border-base-300';
+
           return `
             <div
               data-ctx-type="live-tab"
@@ -314,20 +241,31 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
               data-tab-url="${esc(t.url)}"
               data-discarded="${t.discarded ? 'true' : 'false'}"
               data-active="${t.active ? 'true' : 'false'}"
-              class="group flex items-start gap-2 px-2 py-1.5 rounded-lg hover:bg-base-200/90 transition-colors border border-transparent hover:border-base-300 ${t.active ? 'bg-primary/10 border-primary/25' : ''}"
-              title="Click to switch in Chrome · Right-click for Add to Inbox Folder &amp; more — ${esc(t.url)}"
+              class="group flex items-start gap-2 px-2 py-1.5 rounded-lg hover:bg-base-200/90 transition-colors border ${rowToneCls}"
+              title="Check box / Ctrl+Click / Shift+Click to select links · Right-click to Stash · Click title to switch in Chrome — ${esc(t.url)}"
             >
-              <div class="pt-0.5">${renderFavicon(t.favIconUrl, t.domain, bridgePort)}</div>
+              <div class="pt-0.5 flex items-center gap-1.5 shrink-0">
+                <input
+                  type="checkbox"
+                  data-action="toggle-select-live-tab"
+                  data-tab-id="${t.id}"
+                  class="checkbox checkbox-xs checkbox-primary rounded-sm cursor-pointer"
+                  ${isSelected ? 'checked' : ''}
+                  aria-label="Select ${esc(t.title)}"
+                  title="Select link (Shift+Click for range · right-click or click Stash)"
+                />
+                ${renderFavicon(t.favIconUrl, t.domain, bridgePort)}
+              </div>
               <div class="min-w-0 flex-1">
-                <div class="cursor-pointer" data-action="focus-live-tab" data-tab-id="${t.id}" data-window-id="${t.windowId}" title="Click to switch to this tab in Chrome — ${esc(t.url)}">
+                <button type="button" class="text-left w-full cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded" data-action="focus-live-tab" data-tab-id="${t.id}" data-window-id="${t.windowId}" title="Click or press Enter to switch in Chrome · Ctrl+Click or Shift+Click to select — ${esc(t.url)}">
                   <div class="text-xs font-medium leading-snug truncate ${t.discarded ? 'opacity-65' : ''}">${esc(t.title)}</div>
                   <div class="flex items-center flex-wrap gap-1 mt-0.5">
-                    <span class="text-[10px] opacity-55 truncate max-w-[140px]">${esc(t.domain || t.url)}</span>
+                    <span class="text-[10px] opacity-55 truncate max-w-[132px]">${esc(t.domain || t.url)}</span>
                     ${semBadge}
                     ${grpBadge}
                     ${statePills}
                   </div>
-                </div>
+                </button>
                 ${sugHtml}
               </div>
               <div class="flex items-center gap-0.5 shrink-0 opacity-80 group-hover:opacity-100">
@@ -343,6 +281,16 @@ export function renderLiveTabsView(live, search, bridgePort = 47821, semanticCtx
         <section class="card bg-base-100 border border-base-300 shadow-xs">
           <div class="px-2.5 py-1.5 border-b border-base-300 flex items-center justify-between gap-2 bg-base-100 rounded-t-box">
             <div class="text-[11px] font-semibold flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                data-action="toggle-select-live-window"
+                data-window-id="${winId}"
+                class="checkbox checkbox-xs checkbox-primary rounded-sm cursor-pointer"
+                ${winAllSelected ? 'checked' : ''}
+                ${winSomeSelected ? 'data-indeterminate="true"' : ''}
+                aria-label="Select all tabs in Window ${winIdx}"
+                title="${winAllSelected ? `Deselect all tabs in Window ${winIdx}` : `Select all ${winTabs.length} tabs in Window ${winIdx}`}"
+              />
               <span>Window ${winIdx}</span>
               <span class="badge badge-xs badge-ghost" title="${winTabs.length} open tabs in this window">${winTabs.length}</span>
             </div>
@@ -364,77 +312,20 @@ export function alphaCompare(a, b) {
   });
 }
 
-export function renderItemsList(items, { space, folderMap, emptyTitle, emptyHint, bridgePort = 47821 }) {
-  if (!items || items.length === 0) {
-    return `
-      <div class="card bg-base-100 border border-base-300">
-        <div class="card-body p-5 text-center items-center gap-1">
-          <div class="text-xs font-semibold opacity-80">${esc(emptyTitle)}</div>
-          <p class="text-[11px] opacity-60">${esc(emptyHint)}</p>
-        </div>
-      </div>`;
-  }
-
-  const sortedItems = [...items].sort((a, b) => alphaCompare(a.title, b.title) || alphaCompare(a.url, b.url));
-  return sortedItems
-    .map((item) => {
-      const folderName = item.folder_id ? folderMap.get(item.folder_id)?.name : null;
-      const tagsHtml = (item.tags || [])
-        .map((t) => `<button data-action="filter-tag" data-tag="${esc(t.name)}" class="badge badge-xs badge-primary badge-soft cursor-pointer" title="Filter by tag #${esc(t.name)}">#${esc(t.name)}</button>`)
-        .join('');
-
-      const noteHtml = item.note
-        ? `<div class="text-[11px] opacity-80 mt-1 bg-base-200/80 rounded px-2 py-1 selectable">${esc(item.note)}</div>`
-        : '';
-
-      const highlightHtml = item.highlight_text
-        ? `<blockquote class="text-[11px] opacity-75 italic mt-1 border-l-2 border-primary pl-2 line-clamp-2 selectable">"${esc(item.highlight_text)}"</blockquote>`
-        : '';
-
-      const moveBtn =
-        space === 'inbox'
-          ? `<button data-action="open-move-bookmark" data-id="${esc(item.id)}" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Move this link into Chrome Bookmarks (syncs directly to Chrome)">★ Mark</button>`
-          : '';
-
-      return `
-        <article class="card bg-base-100 border border-base-300 hover:border-primary/40 transition-colors shadow-xs">
-          <div class="p-2.5 flex flex-col gap-1">
-            <div class="flex items-start gap-2">
-              <div class="pt-0.5">${renderFavicon(item.fav_icon_url, item.domain || item.url, bridgePort)}</div>
-              <div class="min-w-0 flex-1 cursor-pointer" data-action="open-url" data-url="${esc(item.url)}" title="Click to open in Chrome — ${esc(item.url)}">
-                <div class="text-xs font-medium leading-snug line-clamp-2 hover:text-primary transition-colors">${esc(item.title)}</div>
-                <div class="flex items-center flex-wrap gap-1.5 mt-0.5 text-[10px] opacity-60">
-                  <span class="truncate max-w-[155px]">${esc(item.domain || item.url)}</span>
-                  ${folderName ? `<span class="badge badge-xs badge-ghost" title="Folder: ${esc(folderName)}">${esc(folderName)}</span>` : ''}
-                  <span>${esc(formatRelativeTime(item.updated_at || item.created_at))}</span>
-                </div>
-              </div>
-              <div class="pt-0.5 shrink-0">${renderWatchStatusIcon(item.watch_status)}</div>
-            </div>
-
-            ${noteHtml}
-            ${highlightHtml}
-
-            <div class="flex items-center justify-between gap-1 pt-1 mt-0.5 border-t border-base-200">
-              <div class="flex items-center flex-wrap gap-1 min-w-0">${tagsHtml}</div>
-              <div class="flex items-center gap-0.5 shrink-0">
-                ${moveBtn}
-                <button data-action="edit-item" data-id="${esc(item.id)}" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Edit title, URL, folder, note, or tags">Edit</button>
-                <button data-action="delete-item" data-id="${esc(item.id)}" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5 text-error/80 hover:text-error" title="${space === 'bookmark' ? 'Delete bookmark from Chrome-Band and Chrome' : 'Delete from Tab Inbox'}">✕</button>
-              </div>
-            </div>
-          </div>
-        </article>`;
-    })
-    .join('');
-}
-
 const PROTECTED_ROOT_CHROME_IDS = new Set(['0', '1', '2', '3']);
 
 export function renderInboxTreeView(
   folders,
   items,
-  { expandedIds, selectedFolderId, search = '', activeTag = null, bridgePort = 47821, semanticScores = null, inboxSuggestions = null }
+  {
+    expandedIds = new Set(),
+    selectedFolderId = null,
+    search = '',
+    activeTag = null,
+    bridgePort = 47821,
+    semanticScores = null,
+    inboxSuggestions = null,
+  } = {}
 ) {
   const q = (search || '').trim().toLowerCase();
   const folderList = folders || [];
@@ -557,7 +448,7 @@ export function renderInboxTreeView(
       >
         <div class="shrink-0 pt-0.5 pointer-events-none">${renderFavicon(it.fav_icon_url, it.domain || it.url, bridgePort)}</div>
         <div class="min-w-0 flex-1">
-          <div class="cursor-pointer" data-action="open-url" data-url="${esc(it.url)}">
+          <button type="button" class="text-left w-full cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded" data-action="open-url" data-url="${esc(it.url)}">
             <div class="text-xs font-medium leading-tight truncate hover:text-primary">${esc(it.title)}</div>
             <div class="flex items-center flex-wrap gap-1 mt-0.5">
               <span class="text-[10px] opacity-55 truncate max-w-[155px]">${esc(it.domain || it.url)}</span>
@@ -567,12 +458,16 @@ export function renderInboxTreeView(
               ${hlBadge}
               ${tagBadges}
             </div>
-          </div>
+          </button>
           ${sugChips}
         </div>
         <div class="shrink-0 pt-0.5">${renderWatchStatusIcon(it.watch_status, it.id, it.snooze_until)}</div>
       </div>`;
   };
+
+  let renderedInboxRows = 0;
+  let totalMatchingInboxRows = 0;
+  const rowCap = q ? MAX_SEARCH_ROWS : Infinity;
 
   const renderFolderBranch = (node, depth) => {
     if (!folderMatches(node)) return '';
@@ -580,13 +475,21 @@ export function renderInboxTreeView(
     const isExpanded = q || activeTag ? true : expandedIds.has(node.id);
     const isSelected = selectedFolderId === node.id;
     const linkCount = countFolderLinks(node);
+    const matchingLinks = node.links.filter(itemMatches);
+    totalMatchingInboxRows += matchingLinks.length;
 
-    const childrenHtml = isExpanded
-      ? [
-          ...node.subfolders.map((sf) => renderFolderBranch(sf, depth + 1)),
-          ...node.links.filter(itemMatches).map((it) => renderLinkRow(it, depth + 1)),
-        ].join('')
-      : '';
+    let childrenHtml = '';
+    if (isExpanded) {
+      const subHtml = node.subfolders.map((sf) => renderFolderBranch(sf, depth + 1)).join('');
+      const allowedLinks = [];
+      for (const it of matchingLinks) {
+        if (renderedInboxRows >= rowCap) break;
+        renderedInboxRows++;
+        allowedLinks.push(renderLinkRow(it, depth + 1));
+      }
+      childrenHtml = subHtml + allowedLinks.join('');
+    }
+    if (q && renderedInboxRows >= rowCap && !childrenHtml) return '';
 
     const emptyChildHint =
       isExpanded && !childrenHtml
@@ -626,18 +529,35 @@ export function renderInboxTreeView(
   if (!branchesHtml) {
     return `<div class="text-center py-8 text-xs opacity-60">No matching Inbox links or folders.</div>`;
   }
+  const capBanner =
+    q && totalMatchingInboxRows > rowCap
+      ? `<div class="px-2.5 py-1.5 text-[11px] text-center opacity-70 border-t border-base-300">Showing ${rowCap} of ${totalMatchingInboxRows} matching links</div>`
+      : '';
 
   return `
     <div id="inboxTreeRoot" class="card bg-base-100 border border-base-300 shadow-xs p-1.5 space-y-0.5 min-h-[120px]">
       ${branchesHtml}
+      ${capBanner}
     </div>`;
 }
 
 export function renderBookmarkTreeView(
   folders,
   items,
-  { expandedIds, selectedFolderId, search = '', activeTag = null, bridgePort = 47821, semanticScores = null, bookmarkSuggestions = null }
+  {
+    expandedIds = new Set(),
+    selectedFolderId = null,
+    search = '',
+    activeTag = null,
+    bridgePort = 47821,
+    semanticScores = null,
+    bookmarkSuggestions = null,
+    rootChromeIds = null,
+  } = {}
 ) {
+  const protectedRootIds = Array.isArray(rootChromeIds) && rootChromeIds.length > 0
+    ? new Set([...PROTECTED_ROOT_CHROME_IDS, ...rootChromeIds.map(String)])
+    : PROTECTED_ROOT_CHROME_IDS;
   const q = (search || '').trim().toLowerCase();
   const folderList = folders || [];
   const itemList = items || [];
@@ -657,7 +577,10 @@ export function renderBookmarkTreeView(
   for (const f of folderList) {
     nodeMap.set(f.id, {
       ...f,
-      isRoot: !!(f.chrome_bookmark_id && PROTECTED_ROOT_CHROME_IDS.has(String(f.chrome_bookmark_id))),
+      isRoot: Boolean(
+        f.chrome_bookmark_id &&
+        (!f.parent_id || protectedRootIds.has(String(f.chrome_bookmark_id)))
+      ),
       subfolders: [],
       bookmarks: [],
     });
@@ -760,7 +683,7 @@ export function renderBookmarkTreeView(
       >
         <div class="shrink-0 pt-0.5 pointer-events-none">${renderFavicon(it.fav_icon_url, it.domain || it.url, bridgePort)}</div>
         <div class="min-w-0 flex-1">
-          <div class="cursor-pointer" data-action="open-url" data-url="${esc(it.url)}">
+          <button type="button" class="text-left w-full cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded" data-action="open-url" data-url="${esc(it.url)}">
             <div class="text-xs font-medium leading-tight truncate hover:text-primary">${esc(it.title)}</div>
             <div class="flex items-center flex-wrap gap-1 mt-0.5">
               <span class="text-[10px] opacity-55 truncate max-w-[165px]">${esc(it.domain || it.url)}</span>
@@ -769,12 +692,16 @@ export function renderBookmarkTreeView(
               ${noteBadge}
               ${tagBadges}
             </div>
-          </div>
+          </button>
           ${sugHtml}
         </div>
         <div class="shrink-0 pt-0.5">${renderWatchStatusIcon(it.watch_status, it.id, it.snooze_until)}</div>
       </div>`;
   };
+
+  let renderedBmkRows = 0;
+  let totalMatchingBmkRows = 0;
+  const bmkRowCap = q ? MAX_SEARCH_ROWS : Infinity;
 
   const renderFolderBranch = (node, depth) => {
     if (!folderMatches(node)) return '';
@@ -782,13 +709,21 @@ export function renderBookmarkTreeView(
     const isExpanded = q || activeTag ? true : expandedIds.has(node.id);
     const isSelected = selectedFolderId === node.id;
     const linkCount = countFolderLinks(node);
+    const matchingBmks = node.bookmarks.filter(itemMatches);
+    totalMatchingBmkRows += matchingBmks.length;
 
-    const childrenHtml = isExpanded
-      ? [
-          ...node.subfolders.map((sf) => renderFolderBranch(sf, depth + 1)),
-          ...node.bookmarks.filter(itemMatches).map((it) => renderBookmarkRow(it, depth + 1)),
-        ].join('')
-      : '';
+    let childrenHtml = '';
+    if (isExpanded) {
+      const subHtml = node.subfolders.map((sf) => renderFolderBranch(sf, depth + 1)).join('');
+      const allowedRows = [];
+      for (const it of matchingBmks) {
+        if (renderedBmkRows >= bmkRowCap) break;
+        renderedBmkRows++;
+        allowedRows.push(renderBookmarkRow(it, depth + 1));
+      }
+      childrenHtml = subHtml + allowedRows.join('');
+    }
+    if (q && renderedBmkRows >= bmkRowCap && !childrenHtml) return '';
 
     const emptyChildHint =
       isExpanded && !childrenHtml
@@ -819,16 +754,29 @@ export function renderBookmarkTreeView(
   };
 
   const branchesHtml = rootFolders.map((rf) => renderFolderBranch(rf, 0)).join('');
-  const looseHtml = looseBookmarks.filter(itemMatches).map((it) => renderBookmarkRow(it, 0)).join('');
+  const matchingLoose = looseBookmarks.filter(itemMatches);
+  totalMatchingBmkRows += matchingLoose.length;
+  const looseAllowed = [];
+  for (const it of matchingLoose) {
+    if (renderedBmkRows >= bmkRowCap) break;
+    renderedBmkRows++;
+    looseAllowed.push(renderBookmarkRow(it, 0));
+  }
+  const looseHtml = looseAllowed.join('');
 
   if (!branchesHtml && !looseHtml) {
     return `<div class="text-center py-8 text-xs opacity-60">No matching bookmarks or folders.</div>`;
   }
+  const capBanner =
+    q && totalMatchingBmkRows > bmkRowCap
+      ? `<div class="px-2.5 py-1.5 text-[11px] text-center opacity-70 border-t border-base-300">Showing ${bmkRowCap} of ${totalMatchingBmkRows} matching links</div>`
+      : '';
 
   return `
     <div id="bookmarkTreeRoot" class="card bg-base-100 border border-base-300 shadow-xs p-1.5 space-y-0.5 min-h-[120px]">
       ${branchesHtml}
       ${looseHtml}
+      ${capBanner}
     </div>`;
 }
 
@@ -841,14 +789,17 @@ function formatIntervalLabel(mins) {
 }
 
 export function isScannerEntryBroken(e) {
-  return !!e && (e.watch_status === 'error' || e.health_status === 'error');
+  if (!e) return false;
+  if (e.watch_status === 'error' || e.health_status === 'error') return true;
+  if (e.http_status != null && (Number(e.http_status) >= 400 || Number(e.http_status) === 0)) return true;
+  return false;
 }
 
 export function renderScannerView(entries, { filter = 'all', search = '', bridgePort = 47821 } = {}) {
   const q = (search || '').trim().toLowerCase();
   const list = (entries || []).filter((e) => {
     if (filter === 'updated' && e.watch_status !== 'updated') return false;
-    if (filter === 'snoozed' && e.watch_status !== 'snoozed' && !e.snooze_until) return false;
+    if (filter === 'snoozed' && !e.snooze_until) return false;
     if (filter === 'watching' && !e.enabled) return false;
     if (filter === 'error' && !isScannerEntryBroken(e)) return false;
     if (!q) return true;
@@ -921,10 +872,10 @@ export function renderScannerView(entries, { filter = 'all', search = '', bridge
           <div class="p-2.5 flex flex-col gap-1">
             <div class="flex items-start gap-2">
               <div class="pt-0.5">${renderFavicon(e.fav_icon_url, e.domain || e.url, bridgePort)}</div>
-              <div class="min-w-0 flex-1 cursor-pointer" data-action="${e.watch_status === 'updated' ? 'open-diff' : 'open-url'}" data-id="${esc(e.id)}" data-url="${esc(e.url)}" title="${e.watch_status === 'updated' ? 'Click to view Before/After Diff' : `Click to open in Chrome — ${esc(e.url)}`}">
+              <button type="button" class="min-w-0 flex-1 text-left cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded" data-action="${e.watch_status === 'updated' ? 'open-diff' : 'open-url'}" data-id="${esc(e.id)}" data-url="${esc(e.url)}" title="${e.watch_status === 'updated' ? 'Click to view Before/After Diff' : `Click to open in Chrome — ${esc(e.url)}`}">
                 <div class="text-xs font-medium leading-snug truncate hover:text-primary">${esc(e.title)}</div>
                 <div class="text-[10px] opacity-55 truncate">${esc(e.domain || e.url)}${e.last_checked_at ? ` · ${esc(formatRelativeTime(e.last_checked_at))}` : ''}</div>
-              </div>
+              </button>
               <div class="flex items-center gap-0.5 shrink-0">
                 ${renderWatchStatusIcon(e.watch_status, e.id, e.snooze_until)}
                 <button data-action="open-snooze-modal" data-id="${esc(e.id)}" class="btn btn-ghost btn-xs btn-square h-5 w-5 min-h-0" title="Snooze / Resurface Later">⏰</button>

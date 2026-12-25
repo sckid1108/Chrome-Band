@@ -29,44 +29,13 @@ function getAuthTokenFromRequest(req, urlObj) {
   return '';
 }
 
-function isTransportOrTimeoutError(err) {
-  const msg = String(err?.message || err || '');
-  return /timed out|timeout|not connected|failed to send|bridge stopped|socket closed|disconnected|superseded|profile/i.test(msg);
-}
-
-function isDefinitiveChromeRejection(err) {
-  const msg = String(err?.message || err || '');
-  return /can't find bookmark|no bookmark|cannot modify|can't modify|root bookmark|invalid url|invalid parent|not a folder/i.test(msg);
-}
-
-function flattenChromeTreeNodes(treeNodes) {
-  const out = [];
-  const walk = (node, parentChromeId) => {
-    if (!node || typeof node !== 'object') return;
-    const cid = String(node.id);
-    if (cid !== '0') {
-      out.push({
-        id: cid,
-        parentId: parentChromeId ? String(parentChromeId) : String(node.parentId || ''),
-        title: String(node.title || ''),
-        url: node.url ? String(node.url) : '',
-        isFolder: !node.url,
-      });
-    }
-    for (const ch of node.children || []) {
-      walk(ch, cid);
-    }
-  };
-  for (const r of treeNodes || []) walk(r, null);
-  return out;
-}
-
 export class ExtensionBridge {
-  constructor({ db, faviconCache = null, soundLibrary = null, aiAssetsDir = null, onStateChange, onDataChange, onExtensionConnected, onElementPicked, onItemsStashed }) {
+  constructor({ db, faviconCache = null, soundLibrary = null, aiAssetsDir = null, appVersion = '0.8.6', onStateChange, onDataChange, onExtensionConnected, onElementPicked, onItemsStashed }) {
     this.db = db;
     this.faviconCache = faviconCache;
     this.soundLibrary = soundLibrary;
     this.aiAssetsDir = aiAssetsDir ? String(aiAssetsDir).replace(/\\/g, '/').replace(/\/$/, '') : null;
+    this.appVersion = String(appVersion || '0.8.6');
     this.onStateChange = onStateChange || (() => {});
     this.onDataChange = onDataChange || (() => {});
     this.onExtensionConnected = onExtensionConnected || (() => {});
@@ -130,7 +99,9 @@ export class ExtensionBridge {
           },
         });
         this.port = this.server.port;
-        this.db.setSetting('bridge_port', String(this.port));
+        if (candidatePort === tryPorts[0]) {
+          this.db.setSetting('bridge_port', String(this.port));
+        }
         this._startHeartbeat();
         return this.port;
       } catch (err) {
@@ -256,16 +227,20 @@ export class ExtensionBridge {
       return jsonResponse({
         ok: true,
         app: 'Chrome-Band',
-        version: '0.8.5',
+        version: this.appVersion,
         port: this.port,
         connected: this.isConnected(),
       });
     }
 
-    // Local disk-cached site favicons for the Band UI (returns icon image bytes only).
+    // Local disk-cached site favicons for the Band UI (L02: serve only known saved/live domains; no wildcard CORS).
     if (urlObj.pathname === '/favicon' && req.method === 'GET') {
       if (!this.faviconCache) return new Response(null, { status: 404 });
-      return this.faviconCache.getIconResponse(urlObj.searchParams.get('domain') || '');
+      const reqDomain = String(urlObj.searchParams.get('domain') || '').trim().toLowerCase().replace(/^www\./, '');
+      if (!reqDomain || !this._isKnownFaviconDomain(reqDomain)) {
+        return new Response(null, { status: 404 });
+      }
+      return this.faviconCache.getIconResponse(reqDomain);
     }
 
     // Packaged offline AI runtime & ONNX model assets (read-only static files from resources/ai/).
@@ -303,6 +278,19 @@ export class ExtensionBridge {
     }
 
     return jsonResponse({ ok: false, error: 'Not found' }, 404);
+  }
+
+  _isKnownFaviconDomain(domain) {
+    if ((this.liveState.tabs || []).some((t) => String(t.domain || '').toLowerCase() === domain)) {
+      return true;
+    }
+    if (this.db?._one?.('SELECT 1 AS ok FROM items WHERE LOWER(domain) = ? LIMIT 1', domain)) {
+      return true;
+    }
+    if (this.db?._one?.('SELECT 1 AS ok FROM session_tabs WHERE LOWER(url) LIKE ? LIMIT 1', `%${domain}%`)) {
+      return true;
+    }
+    return false;
   }
 
   async _handleAiAssetRequest(rawRelPath, isHead = false) {
@@ -532,7 +520,7 @@ export class ExtensionBridge {
         clearTimeout(pending.timer);
         this.pendingRpc.delete(msg.id);
         if (msg.ok) pending.resolve(msg.result);
-        else pending.reject(new Error(msg.error || 'Extension command failed'));
+        else pending.reject(Object.assign(new Error(msg.error || 'Extension command failed'), { fromExtension: true }));
       }
       return;
     }
@@ -762,7 +750,7 @@ export class ExtensionBridge {
       }
       return { ok: true, parentId: parentFolder.chrome_bookmark_id };
     }
-    return { ok: true, parentId: String(item.payload?.parentId || '1') };
+    return { ok: true, parentId: String(item.payload?.parentId || this.db.getDefaultChromeRootId()) };
   }
 
   async _resolveChromeTargetIdForOp(item) {
@@ -853,7 +841,7 @@ export class ExtensionBridge {
           title: String(n.title || ''),
           url: String(n.url || ''),
           parentId: n.parentId != null ? String(n.parentId) : '',
-          childCount: Array.isArray(n.children) ? n.children.length : 0,
+          childCount: n.childCount || 0,
         }));
         const reason =
           matches.length === 1
@@ -1085,6 +1073,47 @@ export class ExtensionBridge {
             }
           }
 
+          if (dispatchOp === 'bookmarks.removeTree') {
+            let sub = null;
+            let subErr = null;
+            try {
+              sub = await this.callExtension('bookmarks.getSubTree', { id: targetRes.id });
+            } catch (err) {
+              subErr = err;
+            }
+            if (subErr?.fromExtension && /can't find bookmark|no bookmark/i.test(String(subErr.message || ''))) {
+              this.db.deleteSyncOp(item.id);
+              flushed++;
+              progressedThisPass = true;
+              continue;
+            }
+            const node = Array.isArray(sub) ? sub[0] : sub;
+            const known = new Set((item.payload?.knownIds || []).map(String));
+            const unknown = [];
+            const visit = (n) => {
+              for (const c of n?.children || []) {
+                if (!known.has(String(c.id))) unknown.push(c);
+                visit(c);
+              }
+            };
+            if (node && Array.isArray(node.children)) visit(node);
+            if (subErr || !Array.isArray(node?.children) || unknown.length > 0) {
+              const reason = subErr
+                ? `Folder delete paused: could not read Chrome folder ${targetRes.id} (${String(subErr.message || subErr)})`
+                : !Array.isArray(node?.children)
+                  ? `Folder delete paused: could not read the Chrome folder ${targetRes.id}`
+                  : `Folder delete paused: Chrome folder holds ${unknown.length} item(s) that were not in it when you deleted it`;
+              this.db.markSyncOpStatus(item.id, {
+                status: 'review',
+                lastError: reason,
+                incrementAttempt: false,
+              });
+              failed++;
+              continue;
+            }
+            delete resolvedPayload.knownIds;
+          }
+
           this.db.markSyncOpInFlight(item.id, true);
           await this.callExtension(dispatchOp, resolvedPayload);
           this.db.deleteSyncOp(item.id);
@@ -1099,7 +1128,13 @@ export class ExtensionBridge {
             failed++;
             continue;
           }
-          if (isDefinitiveChromeRejection(err)) {
+          if (err?.fromExtension && /^bookmarks\.remove/.test(item.op) && /can't find bookmark|no bookmark/i.test(errMsg)) {
+            this.db.deleteSyncOp(item.id);
+            flushed++;
+            progressedThisPass = true;
+            continue;
+          }
+          if (err?.fromExtension) {
             this.db.markSyncOpStatus(item.id, { status: 'failed', lastError: errMsg });
             failed++;
             continue;
@@ -1164,8 +1199,10 @@ export class ExtensionBridge {
   // Serialized full sync with ZERO redundant tree reads!
   async syncBookmarksFull({ allowLargeRemoval = false, approvalToken = null } = {}) {
     return this._enqueueSerializedBookmarkSync(async () => {
-      await this._flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync: true });
-      return this._requestBookmarkSyncUnlocked({ allowLargeRemoval, approvalToken });
+      const flush = await this._flushBookmarkSyncQueueUnlocked({ skipTrailingTreeSync: true });
+      const stats = await this._requestBookmarkSyncUnlocked({ allowLargeRemoval, approvalToken });
+      if (!stats) return null;
+      return { ...stats, flush };
     });
   }
 }

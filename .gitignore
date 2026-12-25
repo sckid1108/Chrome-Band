@@ -9,6 +9,7 @@ app/.claude/
 *.token
 extension/*.zip
 app/resources/ai/transformers.min.js
+reviews/
 .env
 .DS_Store
 Thumbs.db

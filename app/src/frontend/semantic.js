@@ -9,7 +9,6 @@ const MIN_SUGGEST_LIVE = 0.62;
 const MIN_SUGGEST_BOOKMARK = 0.66;
 const MIN_SUGGEST_TAG = 0.64;
 const MIN_SEARCH_SCORE = 0.56;
-const PROTECTED_CHROME_ROOT_IDS = new Set(['0', '1', '2', '3']);
 
 const FOLDER_STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'your', 'into', 'about', 'how', 'what',
@@ -174,6 +173,9 @@ export class SemanticEngine {
 
     this.indexProgress = { done: 0, total: 0, bytes: 0 };
     this.indexing = false;
+    this.resyncQueued = false;
+    this.vectorsHydrated = false;
+    this.lastSyncAt = 0;
     this.embeddingLive = false;
 
     // Computed suggestions
@@ -565,14 +567,12 @@ export class SemanticEngine {
     return kwScored.slice(0, limit);
   }
 
-  async findBestInboxFolder({ item = null, tab = null, state }) {
-    const top = await this.findTopInboxFolders({ item, tab, state, limit: 1 });
-    return top[0] || null;
-  }
-
   disable() {
     this.enabled = false;
     this.indexing = false;
+    this.resyncQueued = false;
+    this.vectorsHydrated = false;
+    this.lastSyncAt = 0;
     this.embeddingLive = false;
     if (this.summarizerLoaded || this.summarizerBusy) {
       if (this.worker) this._callWorker('unload-embedder', {}).catch(() => {});
@@ -604,35 +604,66 @@ export class SemanticEngine {
   }
 
   async syncAndIndex(state, { forceRebuild = false } = {}) {
-    if (!this.enabled || !this.worker || this.indexing) return;
+    if (!this.enabled || !this.worker) return;
+    if (this.indexing) {
+      this.resyncQueued = true;
+      return;
+    }
     this.indexing = true;
     try {
       if (forceRebuild) {
         await tiny.api.call('clearEmbeddingsIndex');
         this.itemVectors.clear();
+        this.vectorsHydrated = false;
+        this.lastSyncAt = 0;
       }
 
-      const data = await tiny.api.call('getSemanticIndexData');
+      const needVectors = !this.vectorsHydrated;
+      const sinceUpdatedAt = needVectors ? 0 : this.lastSyncAt;
+      const data = await tiny.api.call('getSemanticIndexData', {
+        includeVectors: needVectors,
+        sinceUpdatedAt,
+      });
       if (!this.enabled) return;
 
       const items = data.items || [];
-      this.indexProgress.total = items.length;
+      const allIds = Array.isArray(data.allIds) ? data.allIds : items.map((it) => it.id);
+      const validIdSet = new Set(allIds);
+      this.indexProgress.total = allIds.length;
       this.indexProgress.bytes = data.stats?.bytes || 0;
 
-      // Load persisted SQLite BLOB vectors into memory (v4 M01: track urlRevision too)
-      this.itemVectors.clear();
-      for (const row of data.embeddings || []) {
-        const f32 = base64ToFloat32(row.vectorB64);
-        if (f32 && f32.length > 0) {
-          this.itemVectors.set(row.itemId, {
-            textHash: row.textHash || '',
-            urlRevision: Number(row.urlRevision || 1),
-            vector: f32,
-          });
+      if (needVectors) {
+        // Hydrate persisted SQLite BLOB vectors ONCE when Semantic Search is enabled (M09)
+        this.itemVectors.clear();
+        for (const row of data.embeddings || []) {
+          if (!validIdSet.has(row.itemId)) continue;
+          const f32 = base64ToFloat32(row.vectorB64);
+          if (f32 && f32.length > 0) {
+            this.itemVectors.set(row.itemId, {
+              textHash: row.textHash || '',
+              urlRevision: Number(row.urlRevision || 1),
+              vector: f32,
+            });
+          }
+        }
+        this.vectorsHydrated = true;
+      } else {
+        // Incremental pass: evict any removed item IDs from memory without resending existing vectors!
+        for (const id of Array.from(this.itemVectors.keys())) {
+          if (!validIdSet.has(id)) {
+            this.itemVectors.delete(id);
+          }
+        }
+      }
+      if (data.syncCursor) {
+        this.lastSyncAt = Number(data.syncCursor);
+      } else {
+        for (const it of items) {
+          if (Number(it.updated_at) > this.lastSyncAt) this.lastSyncAt = Number(it.updated_at);
         }
       }
 
-      // Determine items needing embedding (new, content changed, or url_revision changed)
+      // Determine items needing embedding among returned items (new, content changed, or url_revision changed)
       const toEmbed = [];
       for (const item of items) {
         const curRev = Number(item.url_revision || 1);
@@ -710,6 +741,10 @@ export class SemanticEngine {
       }
     } finally {
       this.indexing = false;
+      if (this.resyncQueued && this.enabled && this.worker) {
+        this.resyncQueued = false;
+        this.syncAndIndex(state).catch(() => {});
+      }
     }
   }
 
@@ -841,9 +876,10 @@ export class SemanticEngine {
 
     // 2. Compute Bookmark subfolder centroids (non-root Chrome bookmark folders with >=1 indexed bookmark)
     const bmkFolderMap = new Map(bookmarkFolders.map((f) => [f.id, f]));
+    const protectedRoots = new Set((state.settings?.protectedChromeRootIds || ['0', '1', '2', '3']).map(String));
     const rootBmkFolderIds = new Set(
       bookmarkFolders
-        .filter((f) => !f.parent_id || PROTECTED_CHROME_ROOT_IDS.has(String(f.chrome_bookmark_id || '')))
+        .filter((f) => !f.parent_id || protectedRoots.has(String(f.chrome_bookmark_id || '')))
         .map((f) => f.id)
     );
     const bmkFolderBuckets = new Map();

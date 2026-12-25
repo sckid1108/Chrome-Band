@@ -1,7 +1,7 @@
 // Chrome-Band Desktop Band UI Controller (Vanilla ES Module)
 // Note: Never declare a top-level `chrome` identifier on WebView2!
 
-import { esc, isScannerEntryBroken, formatWindowTitleTelemetry, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
+import { esc, isScannerEntryBroken, formatTabCloseOutcome, formatWindowTitleTelemetry, renderLiveTabsView, renderInboxTreeView, renderBookmarkTreeView, renderSessionsView, renderScannerView } from './ui.js';
 import { SemanticEngine, buildFolderBreadcrumb, deriveShortFolderName } from './semantic.js';
 import { installZoomLock } from './zoom-lock.js';
 
@@ -52,7 +52,8 @@ const state = {
   staleTabCount: 0,
   storageStats: null,
   chromeMemory: null,
-  chromeRamPeakGb: 0,
+  selectedLiveTabIds: new Set(),
+  lastSelectedLiveTabId: null,
   live: { connected: false, tabs: [], windows: [], groups: [], duplicateCanonicalUrls: [] },
   inboxItems: [],
   bookmarkItems: [],
@@ -275,10 +276,6 @@ function expandInboxFolderWithAncestors(folderId, folders = state.inboxFolders) 
   persistExpandedFolders('inbox');
 }
 
-function buildFolderMap(folders) {
-  return new Map((folders || []).map((f) => [f.id, f]));
-}
-
 function populateFolderSelect(selectEl, folders, selectedId = null, includeRootLabel = 'Unfiled / Root') {
   const options = [`<option value="">${esc(includeRootLabel)}</option>`];
   for (const f of folders || []) {
@@ -286,24 +283,6 @@ function populateFolderSelect(selectEl, folders, selectedId = null, includeRootL
     options.push(`<option value="${esc(f.id)}" ${sel}>${esc(f.name)}</option>`);
   }
   selectEl.innerHTML = options.join('');
-}
-
-function filterItems(items, { folderId, tag, search }) {
-  const q = (search || '').trim().toLowerCase();
-  return (items || []).filter((item) => {
-    if (folderId === '__unfiled__' && item.folder_id) return false;
-    if (folderId && folderId !== '__unfiled__' && item.folder_id !== folderId) return false;
-    if (tag && !(item.tags || []).some((t) => t.name === tag)) return false;
-    if (!q) return true;
-    return (
-      (item.title || '').toLowerCase().includes(q) ||
-      (item.url || '').toLowerCase().includes(q) ||
-      (item.domain || '').toLowerCase().includes(q) ||
-      (item.note || '').toLowerCase().includes(q) ||
-      (item.highlight_text || '').toLowerCase().includes(q) ||
-      (item.tags || []).some((t) => t.name.includes(q))
-    );
-  });
 }
 
 function renderHeaderAndCounts() {
@@ -418,6 +397,102 @@ function renderDockControls() {
   if ($('dockWidthReadout')) $('dockWidthReadout').textContent = `${dock.width || 380}px`;
 }
 
+function pruneSelectedLiveTabs() {
+  const openIds = new Set((state.live?.tabs || []).map((t) => t.id));
+  for (const id of [...state.selectedLiveTabIds]) {
+    if (!openIds.has(id)) state.selectedLiveTabIds.delete(id);
+  }
+  if (state.lastSelectedLiveTabId != null && !openIds.has(state.lastSelectedLiveTabId)) {
+    state.lastSelectedLiveTabId = null;
+  }
+}
+
+function getVisibleLiveTabs() {
+  const all = state.live?.tabs || [];
+  const q = (state.search || '').trim().toLowerCase();
+  const hasSemQuery = semanticEngine.enabled && q && semanticEngine.lastSearch.query === (state.search || '').trim();
+  const liveScores = hasSemQuery ? semanticEngine.lastSearch.liveScores : null;
+
+  const filtered = all.filter((t) => {
+    if (!q) return true;
+    const kw =
+      (t.title || '').toLowerCase().includes(q) ||
+      (t.url || '').toLowerCase().includes(q) ||
+      (t.domain || '').toLowerCase().includes(q) ||
+      (t.groupTitle || '').toLowerCase().includes(q);
+    return kw || (liveScores ? liveScores.has(t.id) : false);
+  });
+
+  if (q && liveScores && liveScores.size > 0) {
+    filtered.sort((a, b) => (liveScores.get(b.id) || 0) - (liveScores.get(a.id) || 0));
+  }
+
+  // Match window grouping order in renderLiveTabsView
+  const byWin = new Map();
+  for (const t of filtered) {
+    if (!byWin.has(t.windowId)) byWin.set(t.windowId, []);
+    byWin.get(t.windowId).push(t);
+  }
+  const ordered = [];
+  for (const winTabs of byWin.values()) ordered.push(...winTabs);
+  return ordered;
+}
+
+function applyLiveSelectionToggle(tabId, { shiftKey = false, forceSelect = null } = {}) {
+  if (!Number.isFinite(tabId)) return;
+  const visible = getVisibleLiveTabs();
+  const targetShouldSelect =
+    forceSelect !== null ? !!forceSelect : !state.selectedLiveTabIds.has(tabId);
+
+  if (shiftKey && state.lastSelectedLiveTabId != null) {
+    const idxA = visible.findIndex((t) => t.id === state.lastSelectedLiveTabId);
+    const idxB = visible.findIndex((t) => t.id === tabId);
+    if (idxA !== -1 && idxB !== -1) {
+      const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+      for (let i = lo; i <= hi; i++) {
+        if (targetShouldSelect) state.selectedLiveTabIds.add(visible[i].id);
+        else state.selectedLiveTabIds.delete(visible[i].id);
+      }
+      state.lastSelectedLiveTabId = tabId;
+      renderSubToolbar();
+      renderContent();
+      return;
+    }
+  }
+
+  if (targetShouldSelect) state.selectedLiveTabIds.add(tabId);
+  else state.selectedLiveTabIds.delete(tabId);
+  state.lastSelectedLiveTabId = tabId;
+  renderSubToolbar();
+  renderContent();
+}
+
+async function runStashLiveTabsBatch(tabIds, { closeAfter = true, folderId = null } = {}) {
+  const ids = [...new Set((tabIds || []).map(Number).filter(Number.isFinite))];
+  if (ids.length === 0) return;
+  const res = await tiny.api.call('stashLiveTabsBatch', {
+    tabIds: ids,
+    closeAfter: !!closeAfter,
+    folderId,
+  });
+  for (const id of ids) state.selectedLiveTabIds.delete(id);
+  if (folderId) expandInboxFolderWithAncestors(folderId);
+  const fName = folderId ? buildFolderBreadcrumb(folderId, state.inboxFolders).path : 'Tab Inbox';
+  const closeSuffix = formatTabCloseOutcome({
+    closeRequested: !!closeAfter,
+    requestedCount: res.processedTabCount ?? ids.length,
+    closeResult: res.closeResult,
+    closedCount: res.closedCount,
+  });
+  const dupNote = res.deduplicatedCount > 0 ? ` (${res.deduplicatedCount} duplicate merged)` : '';
+  const verb = `Stashed ${res.stashedCount} unique link(s) to ${fName}${closeSuffix ? ` ${closeSuffix}` : ''}`;
+  const extra = res.skippedNonStorable > 0 ? ` (${res.skippedNonStorable} non-storable skipped)` : '';
+  showToast(verb + dupNote + extra);
+  renderSubToolbar();
+  renderContent();
+  schedulePostActionRamRefresh();
+}
+
 function renderSubToolbar() {
   const bar = $('subToolbar');
 
@@ -429,7 +504,44 @@ function renderSubToolbar() {
     const dupCount = (state.live.duplicateCanonicalUrls || []).length;
     const staleCount = state.staleTabCount || 0;
     const discardableCount = (state.live.tabs || []).filter((t) => !t.active && !t.pinned && !t.audible && !t.discarded).length;
+    const visibleTabs = getVisibleLiveTabs();
+    const selectedCount = state.selectedLiveTabIds.size;
+    const allVisibleSelected = visibleTabs.length > 0 && visibleTabs.every((t) => state.selectedLiveTabIds.has(t.id));
+
+    if (selectedCount > 0) {
+      bar.innerHTML = `
+        <button
+          data-action="stash-selected-live-tabs"
+          data-close-after="true"
+          class="btn btn-xs btn-primary"
+          title="Stash ${selectedCount} selected link(s) into Tab Inbox and close them in Chrome"
+        >📥 Stash (${selectedCount})</button>
+        <button
+          data-action="open-pick-inbox-folder-batch"
+          class="btn btn-xs btn-outline btn-primary"
+          title="Choose an Inbox folder and stash all ${selectedCount} selected link(s) into it"
+        >📁 Folder…</button>
+        <button
+          data-action="toggle-select-all-live"
+          class="btn btn-xs btn-ghost"
+          title="${allVisibleSelected ? 'Deselect all visible open tabs' : `Select all ${visibleTabs.length} visible open tabs`}"
+        >${allVisibleSelected ? 'Deselect All' : 'Select All'}</button>
+        <button
+          data-action="clear-live-selection"
+          class="btn btn-xs btn-ghost ml-auto"
+          title="Clear current selection (${selectedCount} selected)"
+        >✕ Clear</button>
+      `;
+      return;
+    }
+
     bar.innerHTML = `
+      <button
+        data-action="toggle-select-all-live"
+        class="btn btn-xs btn-ghost"
+        ${visibleTabs.length === 0 ? 'disabled' : ''}
+        title="Select all ${visibleTabs.length} visible open Chrome links to batch-stash"
+      >Select All</button>
       <button
         data-action="freeze-inactive-tabs"
         class="btn btn-xs btn-ghost"
@@ -475,7 +587,7 @@ function renderSubToolbar() {
 
   if (state.view === 'scanner') {
     const updCount = state.scannerEntries.filter((e) => e.watch_status === 'updated').length;
-    const snzCount = state.scannerEntries.filter((e) => e.watch_status === 'snoozed' || !!e.snooze_until).length;
+    const snzCount = state.scannerEntries.filter((e) => !!e.snooze_until).length;
     const watchCount = state.scannerEntries.filter((e) => e.enabled).length;
     const errCount = state.scannerEntries.filter((e) => isScannerEntryBroken(e)).length;
     const muted = !!state.settings.scannerMuted;
@@ -511,9 +623,13 @@ function renderContent() {
     area.innerHTML = renderLiveTabsView(state.live, state.search, bridgePort, {
       liveScores,
       liveSuggestions: semanticEngine.enabled ? semanticEngine.liveSuggestions : null,
+      selectedTabIds: state.selectedLiveTabIds,
       chromeMemory: state.chromeMemory,
       ramPeakGb: state.chromeRamPeakGb,
     });
+    for (const cb of area.querySelectorAll('input[data-indeterminate="true"]')) {
+      cb.indeterminate = true;
+    }
     return;
   }
   if (state.view === 'inbox') {
@@ -603,9 +719,7 @@ async function drainRefreshQueue() {
     while (queuedRefreshScopes.size > 0) {
       const batch = [...queuedRefreshScopes];
       queuedRefreshScopes.clear();
-      const myGen = ++refreshGen;
       const res = await tiny.api.call('getScopedState', { scopes: batch });
-      if (myGen !== refreshGen) continue;
       if (res?.full && res.data) {
         applyBootstrapData(res.data);
         renderAll();
@@ -659,11 +773,6 @@ let lastWindowTitle = '';
 function updateChromeMemoryState(mem) {
   if (!mem) return;
   state.chromeMemory = mem;
-  // M03 (Review v3): Exclude unavailable, zero-process, or partial samples from session peak calculations!
-  const privGiB = Number(mem.privateGiB ?? mem.gb) || 0;
-  if (mem.available && mem.status === 'ok' && (mem.sampledCount || 0) > 0 && privGiB > state.chromeRamPeakGb) {
-    state.chromeRamPeakGb = privGiB;
-  }
   const nextTitle = formatWindowTitleTelemetry(mem);
   if (nextTitle !== lastWindowTitle) {
     lastWindowTitle = nextTitle;
@@ -716,6 +825,9 @@ function startChromeMemoryPoller() {
 
 function applyBootstrapData(data) {
   state.settings = data.settings;
+  if (data.settings?.appVersion && $('appVersionBadge')) {
+    $('appVersionBadge').textContent = `v${data.settings.appVersion}`;
+  }
   state.dbPath = data.dbPath;
   state.soundsDir = data.soundsDir || '';
   state.customSounds = data.customSounds || [];
@@ -723,6 +835,7 @@ function applyBootstrapData(data) {
   state.storageStats = data.storageStats || null;
   if (data.chromeMemory) updateChromeMemoryState(data.chromeMemory);
   state.live = data.live;
+  pruneSelectedLiveTabs();
   state.inboxItems = data.inboxItems;
   state.bookmarkItems = data.bookmarkItems;
   state.inboxFolders = data.inboxFolders;
@@ -778,7 +891,11 @@ async function refreshBootstrap() {
       persistExpandedFolders('bookmark');
     }
     if (!state.bookmarkFolderId) {
-      const bar = state.bookmarkFolders.find((f) => f.chrome_bookmark_id === '1') || state.bookmarkFolders[0];
+      const defCid = String(state.settings?.defaultChromeRootId || '1');
+      const bar =
+        state.bookmarkFolders.find((f) => String(f.chrome_bookmark_id) === defCid) ||
+        state.bookmarkFolders.find((f) => String(f.chrome_bookmark_id) === '1') ||
+        state.bookmarkFolders[0];
       if (bar) state.bookmarkFolderId = bar.id;
     }
     state.hasInitializedTreeExpansion = true;
@@ -945,17 +1062,37 @@ function renderSyncSafetyUI() {
             : [];
         const candBtns = candidates
           .slice(0, 3)
-          .map(
-            (c) => `<button
+          .map((c) => {
+            const countSuffix =
+              op.entityType === 'folder' || Number(c.childCount) > 0
+                ? ` (${Number(c.childCount || 0)} items)`
+                : '';
+            return `<button
               type="button"
               data-associate-sync-id="${op.id}"
               data-chrome-id="${esc(c.id)}"
               class="btn btn-outline btn-primary btn-xs h-5 min-h-0 px-1.5 text-[10px]"
               ${op.inFlight ? 'disabled' : ''}
-              title="Explicitly bind local ${esc(op.entityType || 'bookmark')} to Chrome #${esc(c.id)} (${esc(c.title || c.url || '')})"
-            >Link #${esc(c.id)}</button>`
-          )
+              title="Explicitly bind local ${esc(op.entityType || 'bookmark')} to Chrome #${esc(c.id)} (${esc(c.title || c.url || '')}${esc(countSuffix)})"
+            >Link #${esc(c.id)}${esc(countSuffix)}</button>`;
+          })
           .join('');
+        const canRequeueCreate =
+          op.status === 'review' &&
+          op.op === 'bookmarks.create' &&
+          candidates.length === 0 &&
+          !op.deletedLocally &&
+          op.localEntityExists;
+        const createInChromeBtn = canRequeueCreate
+          ? `<button
+              type="button"
+              data-requeue-create-id="${op.id}"
+              class="btn btn-outline btn-primary btn-xs h-5 min-h-0 px-1.5 text-[10px]"
+              ${op.inFlight ? 'disabled' : ''}
+              title="Send this local ${esc(op.entityType || 'bookmark')} to Chrome once (logged in SQLite audit table)"
+            >Create in Chrome</button>`
+          : '';
+        const actionBtnsHtml = candBtns || createInChromeBtn;
         return `
           <div class="rounded bg-base-100 border border-base-300 px-2 py-1.5 flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1 space-y-0.5">
@@ -966,7 +1103,7 @@ function renderSyncSafetyUI() {
               </div>
               <div class="text-[11px] truncate font-medium" title="${esc(target)}">${esc(target)}</div>
               ${op.lastError ? `<div class="text-[10px] text-error/90 leading-snug">${esc(op.lastError)}</div>` : ''}
-              ${candBtns ? `<div class="flex items-center gap-1 flex-wrap pt-1">${candBtns}</div>` : ''}
+              ${actionBtnsHtml ? `<div class="flex items-center gap-1 flex-wrap pt-1">${actionBtnsHtml}</div>` : ''}
             </div>
             <button
               type="button"
@@ -1283,9 +1420,18 @@ $('navTabs').addEventListener('click', (ev) => {
 });
 
 let semanticSearchTimer = null;
+let searchRenderTimer = null;
 $('searchInput').addEventListener('input', (ev) => {
   state.search = ev.target.value;
-  renderContent();
+  if (searchRenderTimer) clearTimeout(searchRenderTimer);
+  if (!state.search.trim()) {
+    renderContent();
+  } else {
+    searchRenderTimer = setTimeout(() => {
+      searchRenderTimer = null;
+      renderContent();
+    }, 120);
+  }
   if (semanticSearchTimer) clearTimeout(semanticSearchTimer);
   if (!state.search.trim()) {
     semanticEngine.lastSearch = { query: '', scores: new Map(), liveScores: new Map() };
@@ -1304,6 +1450,24 @@ window.addEventListener('keydown', (ev) => {
     ev.preventDefault();
     $('searchInput').focus();
     $('searchInput').select();
+    return;
+  }
+  // L01 (Review v5): Open context menu via keyboard (Shift+F10 or ContextMenu key)
+  if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+    const active = document.activeElement;
+    const area = $('contentArea');
+    if (active && area && area.contains(active)) {
+      ev.preventDefault();
+      const rect = active.getBoundingClientRect();
+      active.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          clientX: Math.round(rect.left + Math.min(24, rect.width / 2)),
+          clientY: Math.round(rect.top + rect.height / 2),
+        })
+      );
+    }
   }
 });
 
@@ -1625,8 +1789,9 @@ $('semanticThresholdRange')?.addEventListener('change', async (ev) => {
 
 // ── Inbox Folder Picker Modal (Live "Add to Inbox Folder…" & Inbox "Move to…") ─
 
-let pickInboxMode = 'stash-tab'; // 'stash-tab' | 'move-item'
+let pickInboxMode = 'stash-tab'; // 'stash-tab' | 'stash-batch' | 'move-item'
 let pickInboxItemId = '';
+let pickInboxBatchTabIds = [];
 let pickInboxCurrentFolderId = '__unsorted__';
 let pickInboxSelectedFolderId = '__unsorted__';
 const pickInboxExpanded = new Set(['__unsorted__']);
@@ -1697,25 +1862,42 @@ function renderInboxFolderPickerTree() {
   container.innerHTML = unsortedHtml + restHtml;
 }
 
-function openPickInboxFolderModal({ tabId = null, itemId = null, title = '', currentFolderId = null }) {
+function openPickInboxFolderModal({ tabId = null, tabIds = null, itemId = null, title = '', currentFolderId = null }) {
   const isMove = Boolean(itemId);
-  pickInboxMode = isMove ? 'move-item' : 'stash-tab';
+  const batchIds = Array.isArray(tabIds) ? [...new Set(tabIds.map(Number).filter(Number.isFinite))] : [];
+  const isBatch = !isMove && batchIds.length > 1;
+  pickInboxMode = isMove ? 'move-item' : isBatch ? 'stash-batch' : 'stash-tab';
   pickInboxItemId = isMove ? String(itemId) : '';
+  pickInboxBatchTabIds = isBatch ? batchIds : (tabId != null ? [Number(tabId)] : batchIds);
   pickInboxCurrentFolderId = currentFolderId || '__unsorted__';
 
-  $('pickInboxTabId').value = tabId != null ? String(tabId) : '';
-  $('pickInboxTabLabel').textContent = title || (isMove ? 'Selected Inbox Link' : 'Selected Chrome Tab');
+  $('pickInboxTabId').value = pickInboxBatchTabIds[0] != null ? String(pickInboxBatchTabIds[0]) : '';
+  $('pickInboxTabLabel').textContent =
+    title ||
+    (isMove
+      ? 'Selected Inbox Link'
+      : isBatch
+        ? `${batchIds.length} selected Chrome tabs`
+        : 'Selected Chrome Tab');
   $('pickInboxCloseTabToggle').checked = true;
 
   if ($('pickInboxModalIcon')) $('pickInboxModalIcon').textContent = isMove ? '📁' : '📥';
-  if ($('pickInboxModalTitle')) $('pickInboxModalTitle').textContent = isMove ? 'Move to Inbox Folder' : 'Add to Inbox Folder';
+  if ($('pickInboxModalTitle')) {
+    $('pickInboxModalTitle').textContent = isMove
+      ? 'Move to Inbox Folder'
+      : isBatch
+        ? `Stash ${batchIds.length} Tabs to Folder`
+        : 'Add to Inbox Folder';
+  }
   $('pickInboxCloseTabRow')?.classList.toggle('hidden', isMove);
   const confirmBtn = $('pickInboxConfirmBtn');
   if (confirmBtn) {
-    confirmBtn.textContent = isMove ? 'Move Here' : 'Add to Folder';
+    confirmBtn.textContent = isMove ? 'Move Here' : isBatch ? `Stash ${batchIds.length} Tabs` : 'Add to Folder';
     confirmBtn.title = isMove
       ? 'Move this link into the selected Inbox folder'
-      : 'Stash this tab into the selected Inbox folder';
+      : isBatch
+        ? `Stash all ${batchIds.length} selected tabs into the chosen Inbox folder`
+        : 'Stash this tab into the selected Inbox folder';
   }
 
   pickInboxSelectedFolderId = isMove ? pickInboxCurrentFolderId : (state.inboxFolderId || '__unsorted__');
@@ -1768,13 +1950,30 @@ async function confirmPickInboxFolder() {
       return;
     }
 
-    const tabId = Number($('pickInboxTabId').value);
     const closeAfter = $('pickInboxCloseTabToggle').checked;
-    await tiny.api.call('stashLiveTab', { tabId, closeAfter, folderId });
+    if (pickInboxMode === 'stash-batch' && pickInboxBatchTabIds.length > 0) {
+      $('pickInboxFolderModal').close();
+      await runStashLiveTabsBatch(pickInboxBatchTabIds, { closeAfter, folderId });
+      await refreshBootstrap();
+      return;
+    }
+
+    const tabId = Number($('pickInboxTabId').value);
+    const stashRes = await tiny.api.call('stashLiveTab', { tabId, closeAfter, folderId });
+    state.selectedLiveTabIds.delete(tabId);
     $('pickInboxFolderModal').close();
     if (folderId) expandInboxFolderWithAncestors(folderId);
     const fName = folderId ? buildFolderBreadcrumb(folderId, state.inboxFolders).path : 'Unsorted';
-    showToast(`Added to Inbox → ${fName}`);
+    const closeSuffix = formatTabCloseOutcome({
+      closeRequested: !!closeAfter,
+      requestedCount: 1,
+      closeResult: stashRes?.closeResult,
+    });
+    showToast(
+      stashRes?.deduplicated
+        ? `Already in Inbox → updated in ${fName} ${closeSuffix}`.trim()
+        : `Added to Inbox → ${fName} ${closeSuffix}`.trim()
+    );
     await refreshBootstrap();
   } catch (err) {
     showToast(String(err?.message || err), 'error');
@@ -2013,13 +2212,18 @@ async function executeSmartSortToFolder({ folderId, folderPath, closeAfter, crea
   try {
     const { tab, item } = smartSortState;
     if (tab) {
-      await tiny.api.call('stashLiveTab', { tabId: tab.id, folderId, closeAfter: !!closeAfter });
+      const stashRes = await tiny.api.call('stashLiveTab', { tabId: tab.id, folderId, closeAfter: !!closeAfter });
       $('smartSortModal').close();
       await refreshBootstrap();
       expandInboxFolderWithAncestors(folderId);
       renderAll();
       const verb = createdNew ? 'Created' : 'Smart-stashed →';
-      showToast(`🧠 ${verb} 📁 ${folderPath}${closeAfter ? '' : ' (kept tab open)'}`);
+      const closeSuffix = formatTabCloseOutcome({
+        closeRequested: !!closeAfter,
+        requestedCount: 1,
+        closeResult: stashRes?.closeResult,
+      });
+      showToast(`🧠 ${verb} 📁 ${folderPath} ${closeSuffix}`.trim());
     } else if (item) {
       const prevFolderId = item.folder_id || null;
       await tiny.api.call('updateItem', { id: item.id, patch: { folderId } });
@@ -2219,8 +2423,8 @@ $('itemForm').addEventListener('submit', async (ev) => {
       }
       showToast('Bookmark created & synced to Chrome');
     } else {
-      await tiny.api.call('createInboxItem', { title, url, folderId, note, highlightText, summary, tags });
-      showToast('Added to Tab Inbox');
+      const created = await tiny.api.call('createInboxItem', { title, url, folderId, note, highlightText, summary, tags });
+      showToast(created?.deduplicated ? 'Link already in Tab Inbox — updated without duplicating' : 'Added to Tab Inbox');
     }
     $('itemModal').close();
     await refreshBootstrap();
@@ -2308,17 +2512,109 @@ async function handleActionClick(ev) {
         openSettingsModal();
         break;
 
+      case 'toggle-select-live-tab':
+        applyLiveSelectionToggle(Number(el.dataset.tabId), { shiftKey: !!ev.shiftKey });
+        break;
+
+      case 'toggle-select-live-window': {
+        const winId = Number(el.dataset.windowId);
+        const winTabs = getVisibleLiveTabs().filter((t) => t.windowId === winId);
+        const allSel = winTabs.length > 0 && winTabs.every((t) => state.selectedLiveTabIds.has(t.id));
+        for (const t of winTabs) {
+          if (allSel) state.selectedLiveTabIds.delete(t.id);
+          else state.selectedLiveTabIds.add(t.id);
+        }
+        renderSubToolbar();
+        renderContent();
+        break;
+      }
+
+      case 'toggle-select-all-live': {
+        const vis = getVisibleLiveTabs();
+        const allSel = vis.length > 0 && vis.every((t) => state.selectedLiveTabIds.has(t.id));
+        if (allSel) {
+          for (const t of vis) state.selectedLiveTabIds.delete(t.id);
+        } else {
+          for (const t of vis) state.selectedLiveTabIds.add(t.id);
+        }
+        renderSubToolbar();
+        renderContent();
+        break;
+      }
+
+      case 'clear-live-selection':
+        state.selectedLiveTabIds.clear();
+        state.lastSelectedLiveTabId = null;
+        renderSubToolbar();
+        renderContent();
+        break;
+
+      case 'stash-selected-live-tabs': {
+        const closeAfter = el.dataset.closeAfter !== 'false';
+        await runStashLiveTabsBatch([...state.selectedLiveTabIds], { closeAfter });
+        break;
+      }
+
+      case 'open-pick-inbox-folder-batch': {
+        const ids = [...state.selectedLiveTabIds];
+        if (ids.length === 0) break;
+        openPickInboxFolderModal({
+          tabIds: ids,
+          title: `${ids.length} selected Chrome tab${ids.length === 1 ? '' : 's'}`,
+        });
+        break;
+      }
+
+      case 'discard-selected-live-tabs': {
+        const ids = [...state.selectedLiveTabIds];
+        if (ids.length === 0) break;
+        const res = await tiny.api.call('discardLiveTabsBatch', { tabIds: ids });
+        const count = Array.isArray(res?.discarded) ? res.discarded.length : 0;
+        showToast(count > 0 ? `Frozen ${count} selected tab(s) in Chrome` : 'No selected inactive/unpinned tabs could be frozen', count > 0 ? 'success' : 'warning');
+        schedulePostActionRamRefresh();
+        break;
+      }
+
+      case 'close-selected-live-tabs': {
+        const ids = [...state.selectedLiveTabIds];
+        if (ids.length === 0) break;
+        if (ids.length > 1) {
+          const ok = await uiConfirm({
+            title: `Close ${ids.length} Chrome Tab(s) Without Stashing?`,
+            detail: 'These open tabs will be closed in Chrome without saving them to Tab Inbox.',
+            okLabel: `Close ${ids.length} Tabs`,
+            variant: 'error',
+          });
+          if (!ok) break;
+        }
+        const res = await tiny.api.call('closeLiveTabsBatch', { tabIds: ids });
+        for (const id of ids) state.selectedLiveTabIds.delete(id);
+        renderSubToolbar();
+        renderContent();
+        showToast(`Closed ${res?.closed || 0} tab(s) in Chrome`);
+        schedulePostActionRamRefresh();
+        break;
+      }
+
       case 'focus-live-tab':
+        if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+          ev.preventDefault();
+          applyLiveSelectionToggle(Number(el.dataset.tabId), { shiftKey: !!ev.shiftKey });
+          break;
+        }
         await tiny.api.call('focusLiveTab', {
           tabId: Number(el.dataset.tabId),
           windowId: Number(el.dataset.windowId),
         });
         break;
 
-      case 'close-live-tab':
-        await tiny.api.call('closeLiveTab', { tabId: Number(el.dataset.tabId) });
+      case 'close-live-tab': {
+        const tid = Number(el.dataset.tabId);
+        state.selectedLiveTabIds.delete(tid);
+        await tiny.api.call('closeLiveTab', { tabId: tid });
         schedulePostActionRamRefresh();
         break;
+      }
 
       case 'discard-live-tab':
         await tiny.api.call('discardLiveTab', { tabId: Number(el.dataset.tabId) });
@@ -2343,11 +2639,25 @@ async function handleActionClick(ev) {
         break;
       }
 
-      case 'stash-live-tab':
-        await tiny.api.call('stashLiveTab', { tabId: Number(el.dataset.tabId), closeAfter: true });
-        showToast('Stashed to Tab Inbox & closed');
+      case 'stash-live-tab': {
+        const tid = Number(el.dataset.tabId);
+        const closeAfter = el.dataset.closeAfter !== 'false';
+        const stashRes = await tiny.api.call('stashLiveTab', { tabId: tid, closeAfter });
+        state.selectedLiveTabIds.delete(tid);
+        const closeSuffix = formatTabCloseOutcome({
+          closeRequested: closeAfter,
+          requestedCount: 1,
+          closeResult: stashRes?.closeResult,
+        });
+        if (stashRes?.deduplicated) {
+          showToast(`Already in Tab Inbox — updated ${closeSuffix}`.trim());
+        } else {
+          showToast(`Stashed to Tab Inbox ${closeSuffix}`.trim());
+        }
+        renderSubToolbar();
         schedulePostActionRamRefresh();
         break;
+      }
 
       case 'open-pick-inbox-folder':
         openPickInboxFolderModal({
@@ -2372,9 +2682,14 @@ async function handleActionClick(ev) {
         const tabId = Number(el.dataset.tabId);
         const folderId = el.dataset.folderId || null;
         const fName = folderId ? buildFolderBreadcrumb(folderId, state.inboxFolders).path : 'Inbox';
-        await tiny.api.call('stashLiveTab', { tabId, folderId, closeAfter: true });
+        const stashRes = await tiny.api.call('stashLiveTab', { tabId, folderId, closeAfter: true });
         if (folderId) expandInboxFolderWithAncestors(folderId);
-        showToast(`Stashed & closed → 📁 ${fName}`);
+        const closeSuffix = formatTabCloseOutcome({
+          closeRequested: true,
+          requestedCount: 1,
+          closeResult: stashRes?.closeResult,
+        });
+        showToast(`Stashed ${closeSuffix} → 📁 ${fName}`.trim());
         await refreshBootstrap();
         break;
       }
@@ -2484,12 +2799,22 @@ async function handleActionClick(ev) {
           okLabel: closeAfter ? 'Sweep & Save' : 'Save Session',
         });
         if (!name || !name.trim()) return;
-        await tiny.api.call('saveLiveWindowSession', {
+        const saveRes = await tiny.api.call('saveLiveWindowSession', {
           windowId: Number(el.dataset.windowId),
           name: name.trim(),
           closeAfter,
         });
-        showToast(closeAfter ? 'Window swept to Sessions!' : 'Window saved to Sessions');
+        if (!closeAfter) {
+          showToast('Window saved to Sessions');
+        } else {
+          const nonPinnedCount = (saveRes?.tabs || []).filter((t) => !t.pinned).length;
+          const closeSuffix = formatTabCloseOutcome({
+            closeRequested: true,
+            requestedCount: nonPinnedCount,
+            closeResult: saveRes?.closeResult,
+          });
+          showToast(`Window saved to Sessions ${closeSuffix}`.trim());
+        }
         break;
       }
 
@@ -2926,8 +3251,39 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
   const ctxEl = ev.target.closest('[data-ctx-type]');
   ev.preventDefault();
 
-  // ── Live Tabs Context Menu ─────────────────────────────────────────────────
+  // ── Live Tabs Context Menu (Single or Multi-Selected Links) ───────────────
   if (state.view === 'live') {
+    if (ctxEl?.dataset.ctxType === 'live-tab') {
+      const tabId = Number(ctxEl.dataset.tabId);
+      if (!state.selectedLiveTabIds.has(tabId)) {
+        if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+          applyLiveSelectionToggle(tabId, { shiftKey: !!ev.shiftKey, forceSelect: true });
+        } else if (state.selectedLiveTabIds.size > 0) {
+          state.selectedLiveTabIds.clear();
+          state.selectedLiveTabIds.add(tabId);
+          state.lastSelectedLiveTabId = tabId;
+          renderSubToolbar();
+          renderContent();
+        }
+      }
+    }
+
+    const selCount = state.selectedLiveTabIds.size;
+    if (selCount > 1 || (selCount === 1 && ctxEl?.dataset.ctxType !== 'live-tab')) {
+      const rows = [
+        `<li><button data-action="stash-selected-live-tabs" data-close-after="true" class="font-semibold text-primary" title="Save all ${selCount} selected links to Tab Inbox and close them in Chrome">📥 Stash (${selCount})</button></li>`,
+        `<li><button data-action="stash-selected-live-tabs" data-close-after="false" title="Save all ${selCount} selected links to Tab Inbox while keeping them open in Chrome">📥 Stash &amp; Keep Open (${selCount})</button></li>`,
+        `<li><button data-action="open-pick-inbox-folder-batch" title="Choose an Inbox folder and stash all ${selCount} selected links into it">📁 Stash (${selCount}) to Folder…</button></li>`,
+        `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
+        `<li><button data-action="discard-selected-live-tabs" title="Freeze inactive/unpinned selected tabs in Chrome to free RAM">Zzz Freeze Selected (${selCount})</button></li>`,
+        `<li><button data-action="close-selected-live-tabs" class="text-error" title="Close all ${selCount} selected tabs in Chrome without stashing">✕ Close Selected (${selCount})…</button></li>`,
+        `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
+        `<li><button data-action="clear-live-selection" title="Deselect all selected links">Clear Selection</button></li>`,
+      ];
+      showTreeContextMenu(ev.clientX, ev.clientY, rows.join(''));
+      return;
+    }
+
     if (ctxEl?.dataset.ctxType !== 'live-tab') return;
     const tabId = Number(ctxEl.dataset.tabId);
     const windowId = Number(ctxEl.dataset.windowId);
@@ -2935,9 +3291,10 @@ $('contentArea').addEventListener('contextmenu', (ev) => {
     const isDiscarded = ctxEl.dataset.discarded === 'true';
     const isActive = ctxEl.dataset.active === 'true';
     const rows = [
+      `<li><button data-action="stash-live-tab" data-tab-id="${tabId}" data-close-after="true" class="font-semibold text-primary" title="Save this link to Tab Inbox (Unsorted) and close the tab in Chrome">📥 Stash</button></li>`,
+      `<li><button data-action="stash-live-tab" data-tab-id="${tabId}" data-close-after="false" title="Save this link to Tab Inbox while keeping the tab open in Chrome">📥 Stash &amp; Keep Open</button></li>`,
+      `<li><button data-action="open-pick-inbox-folder" data-tab-id="${tabId}" data-tab-title="${esc(tabTitle)}" title="Browse Inbox folders and stash this tab into a chosen folder">📁 Add to Inbox Folder…</button></li>`,
       `<li><button data-action="smart-sort-to-inbox" data-tab-id="${tabId}" title="Automatically sort into a semantically related Inbox folder, or create a new folder with a short suggested name">🧠 Smart Sort to Inbox…</button></li>`,
-      `<li><button data-action="open-pick-inbox-folder" data-tab-id="${tabId}" data-tab-title="${esc(tabTitle)}" title="Browse Inbox folders and stash this tab into a chosen folder">📥 Add to Inbox Folder…</button></li>`,
-      `<li><button data-action="stash-live-tab" data-tab-id="${tabId}" title="Quick-stash into Unsorted and close tab">Quick Stash to Unsorted</button></li>`,
       `<li class="my-1.5 border-t border-base-300 pointer-events-none"></li>`,
       `<li><button data-action="focus-live-tab" data-tab-id="${tabId}" data-window-id="${windowId}" title="Bring this tab to the front in Chrome">Switch to Tab</button></li>`,
       !isDiscarded && !isActive
@@ -3170,18 +3527,14 @@ window.addEventListener('pointermove', (ev) => {
     return;
   }
 
-  // 2. Dropping a bookmark above or below another bookmark row (reorder or cross-folder insert)
+  // 2. Dropping a bookmark onto another bookmark row moves it into that row's folder (P7: A-Z sorted)
   if (ptrDrag.type === 'bookmark') {
     const bmkRow = under.closest('[data-drag-type="bookmark"]');
-    if (bmkRow && bmkRow.dataset.dragId && bmkRow.dataset.dragId !== ptrDrag.id) {
-      const rect = bmkRow.getBoundingClientRect();
-      const placeBefore = ev.clientY < rect.top + rect.height / 2;
-      bmkRow.classList.add(placeBefore ? 'border-t-primary' : 'border-b-primary');
+    if (bmkRow && bmkRow.dataset.bookmarkFolderId) {
+      bmkRow.classList.add('ring-2', 'ring-primary');
       ptrDrag.dropTarget = {
-        kind: 'bookmark',
-        targetItemId: bmkRow.dataset.dragId,
-        folderId: bmkRow.dataset.bookmarkFolderId || null,
-        placeBefore,
+        kind: 'folder',
+        folderId: bmkRow.dataset.bookmarkFolderId,
       };
     }
   }
@@ -3201,16 +3554,6 @@ window.addEventListener('pointerup', async () => {
     if (finished.type === 'bookmark') {
       if (target.kind === 'folder') {
         await tiny.api.call('moveBookmark', { id: finished.id, folderId: target.folderId });
-        state.expandedBookmarkFolders.add(target.folderId);
-        persistExpandedFolders('bookmark');
-        showToast('Moved link & synced to Chrome');
-      } else if (target.kind === 'bookmark') {
-        await tiny.api.call('moveBookmark', {
-          id: finished.id,
-          folderId: target.folderId,
-          beforeItemId: target.placeBefore ? target.targetItemId : null,
-          afterItemId: target.placeBefore ? null : target.targetItemId,
-        });
         if (target.folderId) {
           state.expandedBookmarkFolders.add(target.folderId);
           persistExpandedFolders('bookmark');
@@ -3271,6 +3614,7 @@ $('contentArea').addEventListener('click', (ev) => {
 let liveEmbedTimer = null;
 tiny.api.on('live-tabs', (liveState) => {
   state.live = liveState;
+  pruneSelectedLiveTabs();
   renderHeaderAndCounts();
   if (state.view === 'live') {
     renderSubToolbar();
@@ -3476,6 +3820,32 @@ $('claimLegacyBookmarksBtn')?.addEventListener('click', async () => {
 });
 
 $('syncQueueList')?.addEventListener('click', async (ev) => {
+  const requeueBtn = ev.target.closest('[data-requeue-create-id]');
+  if (requeueBtn) {
+    const opId = Number(requeueBtn.dataset.requeueCreateId);
+    const op = (state.syncQueueItems || []).find((o) => o.id === opId);
+    if (!op) return;
+    const ok = await uiConfirm({
+      title: 'Create in Chrome?',
+      detail: `Re-sends this local ${op.entityType || 'bookmark'} ("${op.payload?.title || op.payload?.url || op.localId}") to Chrome and records an audit log entry.`,
+      okLabel: 'Create in Chrome',
+      variant: 'primary',
+    });
+    if (!ok) return;
+    try {
+      const res = await tiny.api.call('requeueReviewedCreate', {
+        id: opId,
+        reason: 'Explicitly requested Create in Chrome in Settings',
+      });
+      showToast(res?.flush ? 'Created in Chrome' : 'Queued for Chrome when connected');
+      await refreshSyncQueueInSettings();
+      await refreshBootstrap();
+    } catch (err) {
+      showToast(String(err?.message || err), 'error');
+    }
+    return;
+  }
+
   const assocBtn = ev.target.closest('[data-associate-sync-id]');
   if (assocBtn) {
     const opId = Number(assocBtn.dataset.associateSyncId);

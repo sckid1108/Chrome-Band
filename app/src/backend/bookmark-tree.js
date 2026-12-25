@@ -17,6 +17,8 @@ export function validateAndIndexChromeBookmarkTree(treeNodes) {
   const seenAllIds = new Set();
   const incomingFolderIds = new Set();
   const incomingItemIds = new Set();
+  const rootIds = new Set(['0']);
+  const rootRecords = [];
   const nodes = [];
   const byId = new Map();
   const byKey = new Map();
@@ -70,13 +72,27 @@ export function validateAndIndexChromeBookmarkTree(treeNodes) {
       }
       if (cid !== '0') {
         incomingFolderIds.add(cid);
-        if (depth === 1 && (cid === '1' || cid === '2')) hasStandardChildRoot = true;
+        const folderType = typeof node.folderType === 'string' ? node.folderType : '';
+        if (depth === 1) {
+          rootIds.add(cid);
+          rootRecords.push({ id: cid, folderType, syncing: Boolean(node.syncing) });
+          if (
+            folderType === 'bookmarks-bar' ||
+            folderType === 'other' ||
+            cid === '1' ||
+            cid === '2'
+          ) {
+            hasStandardChildRoot = true;
+          }
+        }
         const rec = {
           id: cid,
           parentId: actualParentId,
           title: String(node.title || ''),
           url: '',
           isFolder: true,
+          folderType,
+          syncing: Boolean(node.syncing),
           childCount: node.children.length,
         };
         nodes.push(rec);
@@ -100,8 +116,17 @@ export function validateAndIndexChromeBookmarkTree(treeNodes) {
   if (!hasStandardChildRoot) {
     return {
       ok: false,
-      reason: 'Incomplete bookmark tree rejected: missing standard root folder ("1" or "2") under root "0"',
+      reason: 'Incomplete bookmark tree rejected: missing standard root folder (bookmarks-bar/other or "1"/"2") under root "0"',
     };
   }
-  return { ok: true, nodes, byId, byKey, incomingFolderIds, incomingItemIds };
+  const preferredRoot =
+    rootRecords.find((r) => r.folderType === 'bookmarks-bar' && r.syncing) ||
+    rootRecords.find((r) => r.folderType === 'bookmarks-bar') ||
+    rootRecords.find((r) => r.id === '1') ||
+    rootRecords.find((r) => r.folderType === 'other' && r.syncing) ||
+    rootRecords.find((r) => r.folderType === 'other' || r.id === '2') ||
+    rootRecords[0];
+  const defaultRootId = preferredRoot ? preferredRoot.id : '1';
+
+  return { ok: true, nodes, byId, byKey, incomingFolderIds, incomingItemIds, rootIds, defaultRootId };
 }

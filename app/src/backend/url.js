@@ -1,5 +1,5 @@
-// URL canonicalization (suggestion-only), launch policy classification,
-// private-host detection, and archival eligibility helpers.
+// URL canonicalization (used for Tab Inbox deduplication and similarity hints),
+// launch policy classification, private-host detection, and archival eligibility helpers.
 
 const TRACKING_PARAMS = new Set([
   'fbclid',
@@ -12,10 +12,6 @@ const TRACKING_PARAMS = new Set([
   'mc_cid',
   'mc_eid',
   'igshid',
-  'si',
-  'spm',
-  'ref_src',
-  'ref_url',
   'vero_conv',
   'vero_id',
   '_hsenc',
@@ -24,7 +20,17 @@ const TRACKING_PARAMS = new Set([
   'mkt_tok',
 ]);
 
-// Used strictly for non-destructive similarity suggestions (never destructive identity!).
+function isShareIdTrackingHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return (
+    h === 'youtube.com' ||
+    h.endsWith('.youtube.com') ||
+    h === 'youtu.be' ||
+    h === 'open.spotify.com'
+  );
+}
+
+// Canonicalizes URLs for Tab Inbox deduplication and similarity checks.
 // Preserves trailing slashes and relative value order for repeated query parameter keys.
 export function canonicalizeUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
@@ -39,12 +45,13 @@ export function canonicalizeUrl(rawUrl) {
       u.port = '';
     }
 
+    const stripSi = isShareIdTrackingHost(u.hostname);
     // Strip tracking params; sort stably by key name only so repeated-key order (?x=1&x=2 vs ?x=2&x=1) is preserved.
     const kept = [];
     let idx = 0;
     for (const [k, v] of u.searchParams.entries()) {
       const lower = k.toLowerCase();
-      if (lower.startsWith('utm_') || TRACKING_PARAMS.has(lower)) continue;
+      if (lower.startsWith('utm_') || TRACKING_PARAMS.has(lower) || (stripSi && lower === 'si')) continue;
       kept.push([k, v, idx++]);
     }
     kept.sort((a, b) => a[0].localeCompare(b[0]) || (a[2] - b[2]));

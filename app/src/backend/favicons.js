@@ -98,7 +98,6 @@ export class FaviconCache {
             headers: {
               'Content-Type': 'image/png',
               'Cache-Control': 'public, max-age=604800',
-              'Access-Control-Allow-Origin': '*',
             },
           });
         }
@@ -138,7 +137,6 @@ export class FaviconCache {
       headers: {
         'Content-Type': result.contentType || 'image/png',
         'Cache-Control': 'public, max-age=604800',
-        'Access-Control-Allow-Origin': '*',
       },
     });
   }

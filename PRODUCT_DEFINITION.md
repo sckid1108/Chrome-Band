@@ -13,7 +13,7 @@ Keeping dozens or hundreds of Google Chrome tabs open consumes massive amounts o
 3. Many tabs stay open solely to check whether a page has changed.
 
 ### The Solution
-**Chrome-Band** pairs a thin **Chrome Extension (Manifest V3)** with a lightweight (~5 MB) **TinyJS (`v0.82.0`) portable Windows desktop app**. It gives you a dedicated, ultra-low-RAM workspace that can lock to the left or right edge of your desktop, offload and organize Chrome tabs, perform live CRUD on Chrome Bookmarks, preview pages without cluttering Chrome, and proactively scan watched URLs so pages tap *you* on the shoulder when they update.
+**Chrome-Band** pairs a thin **Chrome Extension (Manifest V3)** with a lightweight (~5 MB) **TinyJS (`v0.83.1`) portable Windows desktop app**. It gives you a dedicated, ultra-low-RAM workspace that can lock to the left or right edge of your desktop, offload and organize Chrome tabs, perform live CRUD on Chrome Bookmarks, preview pages without cluttering Chrome, and proactively scan watched URLs so pages tap *you* on the shoulder when they update.
 
 ### Target Audience & Design Principles
 - **Primary Target:** Personal daily driver first—optimized for speed, zero bloat, and keyboard-friendly ergonomics, built cleanly enough to share or open-source later.
@@ -34,7 +34,7 @@ flowchart LR
         WS["127.0.0.1 WebSocket + HTTP API\n(Shared Pairing Token, Zero Registry)"]
     end
 
-    subgraph App["Chrome-Band Desktop App (TinyJS v0.82.0 Portable)"]
+    subgraph App["Chrome-Band Desktop App (TinyJS v0.83.1 Portable)"]
         BE["txiki.js Backend\n• SQLite DB & Portable FS\n• URL Scanner & RSS Poller\n• Link-Health Checker\n• Windows AppBar FFI\n• System Tray & Toast Alerts"]
         FE["WebView2 Frontend (Band UI)\n• Tab Inbox / Live Tabs / Bookmarks\n• Cached Reader & Diff Pane\n• Web Audio Alert Chimes\n• bge-small-en-v1.5 Embedder\n• Pluggable Offline Fallback (t5-small)"]
         PREV["Child WebView2 Window\n(On-Demand Live Site Preview)"]
@@ -52,7 +52,7 @@ flowchart LR
 ```
 
 ### Runtime & Stack
-- **Desktop Shell:** TinyJS `v0.82.0` in **Portable Mode** (`tinyjs.json` configured with local portable data directory).
+- **Desktop Shell:** TinyJS `v0.83.1` in **Portable Mode** (`tinyjs.json` configured with local portable data directory).
 - **Backend (`txiki.js`):** Built-in SQLite, native `fetch`, local TCP/WebSocket/HTTP server, filesystem access, and Windows FFI (`shell32.dll` / `user32.dll`) for desktop AppBar docking.
 - **Frontend (WebView2):** Lightweight HTML/CSS/JS UI with Web Audio API sound alerts and WebGPU/WASM support for local AI inference.
 - **Chrome Extension (Manifest V3):** Uses `chrome.tabs`, `chrome.tabGroups`, `chrome.bookmarks`, `chrome.alarms`, and `chrome.commands` (hotkeys). Connects automatically to `127.0.0.1` using a user-paired token stored in `chrome.storage.local`.
@@ -144,7 +144,7 @@ Chrome-Band supports switching modes seamlessly from the header bar or Settings:
 ## 5. Phased Implementation Roadmap
 
 ### Phase 1 — Core Foundation (MVP)
-- Scaffold TinyJS `v0.82.0` portable app (`tinyjs.json`, SQLite setup, system tray, minimize-to-taskbar).
+- Scaffold TinyJS `v0.83.1` portable app (`tinyjs.json`, SQLite setup, system tray, minimize-to-taskbar).
 - Implement `127.0.0.1` WebSocket + HTTP bridge with pairing token authentication.
 - Build Chrome-Band MV3 Extension: live open-tabs stream, **Freeze/Discard in place (`chrome.tabs.discard`)**, quick-send & close (with **highlighted text + quick note**), session capture/restore, **rolling crash-recovery snapshots**, and full **bi-directional `chrome.bookmarks` CRUD sync** (including Inbox → Bookmarks move + offline `sync_queue`).
 - Build Band UI: **Live Tabs**, **Tab Inbox**, **Bookmarks**, Folders/Tags, URL deduplication, and fast text search.

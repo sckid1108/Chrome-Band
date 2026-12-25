@@ -915,6 +915,24 @@ async function safeCloseVerifiedTabs(expectedTabs = []) {
   };
 }
 
+async function resolveDefaultChromeBookmarkRootId() {
+  try {
+    const tree = await chrome.bookmarks.getTree();
+    const root = Array.isArray(tree) ? tree.find((n) => String(n?.id) === '0') : null;
+    const kids = Array.isArray(root?.children) ? root.children.filter((c) => !c?.url) : [];
+    const pick =
+      kids.find((c) => c.folderType === 'bookmarks-bar' && c.syncing) ||
+      kids.find((c) => c.folderType === 'bookmarks-bar') ||
+      kids.find((c) => String(c.id) === '1') ||
+      kids.find((c) => c.folderType === 'other' && c.syncing) ||
+      kids.find((c) => c.folderType === 'other' || String(c.id) === '2') ||
+      kids[0];
+    return pick ? String(pick.id) : '1';
+  } catch {
+    return '1';
+  }
+}
+
 async function handleRpcCall({ id, action, payload }) {
   try {
     let result = null;
@@ -1146,9 +1164,10 @@ async function handleRpcCall({ id, action, payload }) {
         break;
       }
       case 'bookmarks.create': {
+        const fallbackParent = payload.parentId ? String(payload.parentId) : await resolveDefaultChromeBookmarkRootId();
         result = await withBookmarkRpcTracking(null, () => {
           const createArgs = {
-            parentId: payload.parentId || '1',
+            parentId: fallbackParent,
             title: payload.title || '',
           };
           if (payload.url) createArgs.url = payload.url;
@@ -1166,9 +1185,10 @@ async function handleRpcCall({ id, action, payload }) {
         break;
       }
       case 'bookmarks.move': {
+        const fallbackParent = payload.parentId ? String(payload.parentId) : await resolveDefaultChromeBookmarkRootId();
         result = await withBookmarkRpcTracking(payload.id, async () => {
           const movingId = String(payload.id);
-          let dest = { parentId: String(payload.parentId || '1') };
+          let dest = { parentId: fallbackParent };
 
           if (payload.beforeChromeId || payload.afterChromeId) {
             const refId = String(payload.beforeChromeId || payload.afterChromeId);
@@ -1280,23 +1300,36 @@ async function handleRpcCall({ id, action, payload }) {
         }
 
         if (!text && targetUrl) {
-          if (selector) {
-            // H07: Never fall back to whole-page stripped text when a CSS selector was configured
-            result = {
-              ok: false,
-              status: 422,
-              text: '',
-              via: 'fetch',
-              selectorMatched: false,
-              error: `CSS selector "${selector}" requires a matching DOM element`,
-            };
-            break;
-          }
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), timeoutMs);
           try {
             const r = await fetch(targetUrl, { credentials: 'include', signal: controller.signal });
             const html = await readResponseTextBounded(r, maxBytes);
+            if (selector) {
+              // H08 (Review v5): Parse fetched HTML with a real DOMParser inside the Offscreen Document!
+              try {
+                const offRes = await callOffscreen('offscreen.querySelector', { html, selector });
+                result = {
+                  ok: Boolean(offRes.matched && offRes.text),
+                  status: r.status,
+                  text: offRes.text || '',
+                  via: 'offscreen-dom',
+                  selectorMatched: Boolean(offRes.matched),
+                  ...(offRes.matched ? {} : { error: `CSS selector "${selector}" did not match any element` }),
+                };
+                break;
+              } catch {
+                result = {
+                  ok: false,
+                  status: 422,
+                  text: '',
+                  via: 'fetch',
+                  selectorMatched: false,
+                  error: `CSS selector "${selector}" requires a matching DOM element`,
+                };
+                break;
+              }
+            }
             let stripped = html.replace(/<!--[\s\S]*?-->/g, ' ');
             const dropRe = /<(script|style|noscript|svg|iframe|template|head|object|embed|canvas|select|nav|footer|aside|dialog|menu)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi;
             for (let pass = 0; pass < 3; pass++) {

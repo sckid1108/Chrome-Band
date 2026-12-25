@@ -12,8 +12,6 @@ import { UrlScanner, extractReadableText, looksLikeRawHtml } from './scanner.js'
 import { isStorableUrl, classifyLaunchUrl } from './url.js';
 import { resolveSelfContainedDataDir } from './portable.js';
 
-const PROTECTED_CHROME_ROOT_IDS = new Set(['0', '1', '2', '3']);
-
 let db = null;
 let bridge = null;
 let docking = null;
@@ -23,6 +21,7 @@ let soundLibrary = null;
 let appRef = null;
 let tokenFilePath = null;
 let resolvedDataDir = '';
+let resolvedAppVersion = '0.8.6';
 let activePreviewWinId = null;
 let lastPreviewSpec = null;
 let previewSeq = 0;
@@ -323,12 +322,18 @@ const backendInitializer = createSingleFlightInitializer({
     }
     const resourcesRoot = (paths?.resources || `${tjs.cwd}/resources`).replace(/\\/g, '/').replace(/\/$/, '');
     const aiAssetsDir = `${resourcesRoot}/ai`;
+    const appInfo = targetApp && typeof targetApp.info === 'function'
+      ? await targetApp.info().catch(() => null)
+      : null;
+    const localAppVersion = String(appInfo?.version || '0.8.6');
+    ctx.appVersion = localAppVersion;
 
     const localBridge = new ExtensionBridge({
       db: localDb,
       faviconCache,
       soundLibrary: localSoundLibrary,
       aiAssetsDir,
+      appVersion: localAppVersion,
       onStateChange: (liveState) => {
         if (appRef) appRef.push('live-tabs', liveState);
       },
@@ -422,6 +427,7 @@ const backendInitializer = createSingleFlightInitializer({
     chromeMemory = ctx.chromeMemory;
     tokenFilePath = ctx.tokenFilePath;
     resolvedDataDir = ctx.resolvedDataDir;
+    resolvedAppVersion = ctx.appVersion || '0.8.6';
   },
   cleanup: cleanupInitContext,
 });
@@ -470,6 +476,7 @@ async function getFullState() {
 
   return {
     settings: {
+      appVersion: resolvedAppVersion,
       pairingToken: settings.pairing_token,
       bridgePort: bridge.port,
       theme: settings.theme || 'chromeband-light',
@@ -496,6 +503,8 @@ async function getFullState() {
       },
       expandedInboxFolders: parseJsonArraySetting(settings.ui_expanded_inbox_folders),
       expandedBookmarkFolders: parseJsonArraySetting(settings.ui_expanded_bookmark_folders),
+      protectedChromeRootIds: [...db.getProtectedChromeRootIds()],
+      defaultChromeRootId: db.getDefaultChromeRootId(),
       dock: docking
         ? docking.getState()
         : {
@@ -576,14 +585,6 @@ async function getScopedState(scopes = ['all']) {
     patch.storageStats = db.getStorageStats();
   }
   return { full: false, patch };
-}
-
-function resolveChromeParentIdStrict(localFolderId) {
-  if (!localFolderId) return { ok: true, chromeId: '1' }; // Default to Chrome "Bookmarks Bar"
-  const folder = db.getFolder(localFolderId);
-  if (!folder) return { ok: true, chromeId: '1' };
-  if (folder.chrome_bookmark_id) return { ok: true, chromeId: folder.chrome_bookmark_id };
-  return { ok: false, waitingForParent: true, localParentId: folder.id };
 }
 
 export async function init(app) {
@@ -748,9 +749,35 @@ export const api = {
     return bridge.callExtension('tabs.close', { tabIds: [tabId] });
   },
 
+  async closeLiveTabsBatch({ tabIds = [] } = {}, app) {
+    await ensureInitialized(app);
+    const live = bridge.getLiveState();
+    const idSet = new Set((Array.isArray(tabIds) ? tabIds : []).map(Number).filter(Number.isFinite));
+    const expectedTabs = (live.tabs || [])
+      .filter((t) => idSet.has(t.id))
+      .map((t) => ({ id: t.id, url: t.url || '', skipPinned: false, skipActive: false }));
+    if (expectedTabs.length === 0) {
+      return { closed: 0, closedTabIds: [], skippedTabs: [], failedTabIds: [] };
+    }
+    return bridge.callExtension('tabs.close', { expectedTabs });
+  },
+
   async discardLiveTab({ tabId }, app) {
     await ensureInitialized(app);
     return bridge.callExtension('tabs.discard', { tabIds: [tabId] });
+  },
+
+  async discardLiveTabsBatch({ tabIds = [] } = {}, app) {
+    await ensureInitialized(app);
+    const live = bridge.getLiveState();
+    const idSet = new Set((Array.isArray(tabIds) ? tabIds : []).map(Number).filter(Number.isFinite));
+    const expectedTabs = (live.tabs || [])
+      .filter((t) => idSet.has(t.id) && !t.active && !t.pinned && !t.audible && !t.discarded)
+      .map((t) => ({ id: t.id, url: t.url || '', skipPinned: true, skipActive: true, skipAudible: true }));
+    if (expectedTabs.length === 0) {
+      return { requested: 0, discarded: [], skippedTabs: [], failedTabIds: [] };
+    }
+    return bridge.callExtension('tabs.discard', { expectedTabs });
   },
 
   async getChromeMemory({ force = false } = {}, app) {
@@ -841,6 +868,99 @@ export const api = {
     }
     app.push('data-changed', { scope: 'inbox', at: Date.now() });
     return { ...res, closeResult };
+  },
+
+  // Atomic multi-tab stash: commits all selected storable tabs in one SQLite transaction,
+  // then closes only verified committed tabs in Chrome via one batched RPC (R01 + R05).
+  async stashLiveTabsBatch({ tabIds = [], closeAfter = true, note = '', folderId = null } = {}, app) {
+    await ensureInitialized(app);
+    const liveTabs = bridge.getLiveState().tabs || [];
+    const liveById = new Map(liveTabs.map((t) => [t.id, t]));
+    const uniqueIds = [...new Set((Array.isArray(tabIds) ? tabIds : []).map(Number).filter(Number.isFinite))];
+
+    const targets = [];
+    let skippedNonStorable = 0;
+    let missingCount = 0;
+    for (const tid of uniqueIds) {
+      const t = liveById.get(tid);
+      if (!t) {
+        missingCount++;
+        continue;
+      }
+      if (!isStorableUrl(t.url)) {
+        skippedNonStorable++;
+        continue;
+      }
+      targets.push(t);
+    }
+
+    if (targets.length === 0) {
+      throw new Error(
+        skippedNonStorable > 0
+          ? 'Selected tab(s) are empty or internal new-tab pages and cannot be stashed'
+          : 'Selected tab(s) are no longer open in Chrome'
+      );
+    }
+
+    const committedById = new Map();
+    const expectedTabs = [];
+    let deduplicatedCount = 0;
+    db._tx(() => {
+      for (const t of targets) {
+        const res = db.stashTab({
+          url: t.url,
+          title: t.title,
+          favIconUrl: t.favIconUrl,
+          folderId,
+          note,
+        });
+        if (!res?.item?.id) {
+          throw new Error(`Failed to commit stashed tab "${t.title || t.url}" to database`);
+        }
+        if (res.deduplicated) deduplicatedCount++;
+        committedById.set(res.item.id, res.item);
+        expectedTabs.push({
+          id: t.id,
+          url: t.url,
+          skipPinned: false,
+          skipActive: false,
+        });
+      }
+    });
+    const committedItems = [...committedById.values()];
+
+    let closeResult = null;
+    if (closeAfter && expectedTabs.length > 0 && bridge.isConnected()) {
+      closeResult = await bridge
+        .callExtension('tabs.close', { expectedTabs })
+        .catch((err) => ({
+          closed: 0,
+          closedTabIds: [],
+          skippedTabs: [],
+          failedTabIds: expectedTabs.map((e) => e.id),
+          error: String(err?.message || err),
+        }));
+    }
+
+    if (db.getSetting('offline_no_background_network', 'false') !== 'true') {
+      for (const it of committedItems.slice(0, 12)) {
+        if (it?.id && /^https?:\/\//i.test(it.url || '')) {
+          scanner?.captureOfflineSnapshot(it.id, { background: true }).catch(() => {});
+        }
+      }
+    }
+
+    app.push('data-changed', { scope: 'inbox', at: Date.now() });
+    return {
+      stashedCount: committedItems.length,
+      processedTabCount: targets.length,
+      deduplicatedCount,
+      skippedNonStorable,
+      missingCount,
+      closedCount: Array.isArray(closeResult?.closedTabIds) ? closeResult.closedTabIds.length : 0,
+      items: committedItems,
+      closeResult,
+    };
   },
 
   // R05 + H06: Preview exact-URL duplicate candidates with keeperId, snapshotGen & connectionEpoch
@@ -1070,7 +1190,7 @@ export const api = {
     if (id === '__unsorted__') throw new Error('The Unsorted folder cannot be renamed');
     const existing = db.getFolder(id);
     if (!existing) throw new Error('Folder not found');
-    if (existing.chrome_bookmark_id && PROTECTED_CHROME_ROOT_IDS.has(existing.chrome_bookmark_id)) {
+    if (existing.chrome_bookmark_id && db.getProtectedChromeRootIds().has(String(existing.chrome_bookmark_id))) {
       throw new Error('Chrome root bookmark folders cannot be renamed');
     }
     const updated = db.renameBookmarkFolderAtomicWithSync(id, name);
@@ -1087,7 +1207,7 @@ export const api = {
     const cleanParentId = parentId === '__unsorted__' ? null : (parentId || null);
     const existing = db.getFolder(id);
     if (!existing) throw new Error('Folder not found');
-    if (existing.chrome_bookmark_id && PROTECTED_CHROME_ROOT_IDS.has(existing.chrome_bookmark_id)) {
+    if (existing.chrome_bookmark_id && db.getProtectedChromeRootIds().has(String(existing.chrome_bookmark_id))) {
       throw new Error('Chrome root bookmark folders cannot be moved');
     }
     const updated = db.moveBookmarkFolderAtomicWithSync(id, cleanParentId);
@@ -1113,7 +1233,7 @@ export const api = {
     if (id === '__unsorted__') throw new Error('The Unsorted folder cannot be deleted');
     const existing = db.getFolder(id);
     if (!existing) return { deleted: false };
-    if (existing.chrome_bookmark_id && PROTECTED_CHROME_ROOT_IDS.has(existing.chrome_bookmark_id)) {
+    if (existing.chrome_bookmark_id && db.getProtectedChromeRootIds().has(String(existing.chrome_bookmark_id))) {
       throw new Error('Chrome root bookmark folders cannot be deleted');
     }
     db.deleteFolderAtomicWithSync(id);
@@ -1196,10 +1316,22 @@ export const api = {
     return { ...res, counts: db.countSyncOps() };
   },
 
-  // v4 H01: Explicit user action to claim quarantined legacy ownerless bookmark mirror into current profile.
+  // H03 (Review v5): Explicit user action to re-send a reviewed create with no candidate matches in Chrome.
+  async requeueReviewedCreate({ id, reason = 'Requested Create in Chrome in Settings' }, app) {
+    await ensureInitialized(app);
+    const reqRes = db.requeueReviewedCreate(Number(id), { reason });
+    let flush = null;
+    if (bridge.isConnected()) {
+      flush = await bridge.flushBookmarkSyncQueue();
+    }
+    app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+    return { ok: true, ...reqRes, flush, counts: db.countSyncOps() };
+  },
+
+  // v4 H01 + v5 H05: Explicit user action to claim quarantined legacy ownerless bookmark mirror into current profile.
   async claimLegacyBookmarkArchive({ profileId = '' } = {}, app) {
     await ensureInitialized(app);
-    const targetProfile = String(profileId || db.getSetting('chrome_profile_id', '')).trim();
+    const targetProfile = String(profileId || db.getSetting('paired_profile_id', '')).trim();
     if (!targetProfile) throw new Error('No paired Chrome profile to claim legacy bookmarks into');
     const res = db.claimLegacyBookmarkArchive(targetProfile);
     app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
@@ -1221,11 +1353,23 @@ export const api = {
       const res = await bridge.syncBookmarksFull();
       const after = db.countSyncOps();
       app.push('data-changed', { scope: 'bookmarks', at: Date.now() });
+      if (!res) {
+        return {
+          ok: false,
+          disconnected: true,
+          retriedCount: before.failed,
+          flushed: 0,
+          failed: after.failed,
+          error: 'Chrome extension is disconnected — queued for next connection',
+          counts: after,
+        };
+      }
       return {
-        ok: true,
+        ok: res.ok !== false,
         retriedCount: before.failed,
-        flushed: res?.flush?.flushed || 0,
-        failed: res?.flush?.failed || 0,
+        flushed: res.flush?.flushed || 0,
+        failed: res.flush?.failed || 0,
+        ...(res.reason ? { error: res.reason } : {}),
         counts: after,
       };
     } catch (err) {
@@ -1267,22 +1411,6 @@ export const api = {
       thirdPartyFaviconLookup: db.getSetting('third_party_favicon_lookup', 'false') === 'true',
       backgroundHealthAudit: db.getSetting('background_health_audit', 'false') === 'true',
     };
-  },
-
-  // ── Tags ───────────────────────────────────────────────────────────────────
-
-  async createTag({ name, color = 'primary' }, app) {
-    await ensureInitialized(app);
-    const tag = db.ensureTag(name, color);
-    app.push('data-changed', { scope: 'tags', at: Date.now() });
-    return tag;
-  },
-
-  async deleteTag({ id }, app) {
-    await ensureInitialized(app);
-    db.deleteTag(id);
-    app.push('data-changed', { scope: 'tags', at: Date.now() });
-    return { deleted: true };
   },
 
   // ── Sessions (R10 Accurate Restore Counts & Explicit External Confirmation) ─
@@ -1735,9 +1863,12 @@ export const api = {
     return { width: w, height: h };
   },
 
-  async captureItemSnapshot({ itemId, background = false }, app) {
+  async captureItemSnapshot({ itemId, background = false, allowNetworkInOffline = false }, app) {
     await ensureInitialized(app);
-    return scanner.captureOfflineSnapshot(itemId, { background: !!background });
+    return scanner.captureOfflineSnapshot(itemId, {
+      background: !!background,
+      allowNetworkInOffline: !!allowNetworkInOffline,
+    });
   },
 
   async openLivePreview({ url, title = '' }, app) {
@@ -1772,26 +1903,7 @@ export const api = {
     return { opened: true, windowId: winId };
   },
 
-  async closeLivePreview(_params, app) {
-    await ensureInitialized(app);
-    if (activePreviewWinId) {
-      try {
-        app.window(activePreviewWinId).close();
-      } catch {
-        // ignore
-      }
-      activePreviewWinId = null;
-    }
-    lastPreviewSpec = null;
-    return { closed: true };
-  },
-
   // ── SQLite Storage Maintenance ─────────────────────────────────────────────
-
-  async getStorageStats(_params, app) {
-    await ensureInitialized(app);
-    return db.getStorageStats();
-  },
 
   async compactDatabase({ maxSnapshotsPerItem = 3, maxAgeDays = 30 } = {}, app) {
     await ensureInitialized(app);
@@ -1955,13 +2067,19 @@ export const api = {
     };
   },
 
-  async getSemanticIndexData(_params, app) {
+  async getSemanticIndexData({ includeVectors = true, sinceUpdatedAt = 0 } = {}, app) {
     await ensureInitialized(app);
     const model = 'Xenova/bge-small-en-v1.5';
-    const items = db.listItemsForEmbedding();
-    const rows = db.listEmbeddings(model);
+    const syncCursor = Date.now();
+    const since = Number(sinceUpdatedAt) || 0;
+    const items = db.listItemsForEmbedding({ sinceUpdatedAt: since });
+    const allIds = db.listAllItemIds();
+    const rows = includeVectors === false ? [] : db.listEmbeddings(model);
     return {
       model,
+      syncCursor,
+      incremental: includeVectors === false && since > 0,
+      allIds,
       items,
       embeddings: rows.map((r) => ({
         itemId: r.item_id,
@@ -1995,51 +2113,3 @@ export const api = {
     return { stats: db.getEmbeddingStats() };
   },
 };
-
-async function _syncBookmarkMutationToChrome(_kind, previous, updated) {
-  if (!updated.chrome_bookmark_id) {
-    // Coalesce title/url/folder edits into the unsent bookmarks.create op (R03)
-    db.coalescePendingCreate({
-      entityType: 'item',
-      localId: updated.id,
-      title: updated.title,
-      url: updated.url,
-      localParentId: updated.folder_id || '',
-    });
-    return;
-  }
-  const chromeId = updated.chrome_bookmark_id;
-
-  if (previous.title !== updated.title || previous.url !== updated.url) {
-    const payload = { id: chromeId, title: updated.title, url: updated.url };
-    if (bridge.isConnected()) {
-      await bridge
-        .callExtension('bookmarks.update', payload)
-        .catch(() => db.enqueueSyncOp('bookmarks.update', payload, { entityType: 'item', localId: updated.id }));
-    } else {
-      db.enqueueSyncOp('bookmarks.update', payload, { entityType: 'item', localId: updated.id });
-    }
-  }
-
-  if (previous.folder_id !== updated.folder_id) {
-    const parentRes = resolveChromeParentIdStrict(updated.folder_id);
-    const payload = { id: chromeId, parentId: parentRes.ok ? parentRes.chromeId : undefined };
-    if (bridge.isConnected() && parentRes.ok) {
-      await bridge
-        .callExtension('bookmarks.move', payload)
-        .catch(() =>
-          db.enqueueSyncOp('bookmarks.move', payload, {
-            entityType: 'item',
-            localId: updated.id,
-            localParentId: updated.folder_id || '',
-          })
-        );
-    } else {
-      db.enqueueSyncOp('bookmarks.move', payload, {
-        entityType: 'item',
-        localId: updated.id,
-        localParentId: updated.folder_id || '',
-      });
-    }
-  }
-}

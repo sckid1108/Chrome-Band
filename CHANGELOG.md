@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-25
+
+### Added
+- **Multi-Link Selection + 1-Click & Right-Click Batch Stash (`app/src/frontend/ui.js`, `app/src/frontend/app.js`, `app/src/backend/main.js`)**:
+  - Added per-row selection checkboxes, per-window select-all checkboxes (with partial `indeterminate` state), `Ctrl+Click` toggle, `Shift+Click` range selection, and a `Select All` toggle on the **Live** tab.
+  - Added a 1-click **`📥 Stash (N)`** button and **`📁 Folder…`** batch-stash button directly on the Live sub-toolbar whenever one or more links are selected.
+  - Added **`📥 Stash`** / **`📥 Stash (N)`** at the top of the Live right-click context menu alongside `📥 Stash & Keep Open`, `📁 Stash (N) to Folder…`, `Zzz Freeze Selected (N)`, and `✕ Close Selected (N)…`, backed by a single atomic SQLite transaction (`stashLiveTabsBatch`) and a single batched `tabs.close` extension RPC.
+- **Zero Duplicate Links in Tab Inbox (`app/src/backend/db.js`, `app/src/backend/url.js`, `app/src/backend/scanner.js`)**:
+  - Prevented duplicate Inbox rows whenever stashing tabs (single, batch, extension popup, Auto-Sweep, or `+ Add`) or editing an Inbox item's URL — matching existing Inbox items by exact or canonical URL (stripping marketing tracking params and scoping `si` stripping to YouTube/Spotify so distinct site parameters like `?si=1` vs `?si=2` and paths `/a` vs `/a/` never collide).
+  - Non-destructively merges multiple saved highlights, distinct notes, tags, earliest snooze reminders, current-revision snapshots (keeping prior-URL snapshots at revision `0`), and active Scanner watches, while recording a reversible JSON backup in `bookmark_prune_backups`.
+  - Runs startup Inbox deduplication once per database (`inbox_deduped_v1`) so read queries (`listItems`) remain strictly read-only, and keeps already-organized links in their current folder with untouched notes during Auto-Sweep (`keepFiled` — `M05`).
+
+### Fixed (Software Review v5 — C01–C02, H01–H11, M01–M13, L01–L04, P1–P8)
+- **C01 · TinyJS Origin API Gate (`app/tinyjs.json`)**: Added `"api": { "disable": ["*"], "origins": { "file://*": "all" } }` so remote pages opened in Live Preview have zero access to `tiny.api` or backend events while local `file://` windows keep full access.
+- **C02 · Verified Bookmark Folder Deletion (`app/src/backend/db.js`, `app/src/backend/bridge.js`)**: Recorded recursive `knownIds` at folder-delete time and verified `bookmarks.getSubTree` before `bookmarks.removeTree`, pausing to `review` whenever unseen items exist in Chrome or the subtree cannot be read.
+- **H01, M02, H02, H03, M03 & H05 · Sync Queue Resilience & Recovery**:
+  - Tagged extension `rpc.result` errors with `{ fromExtension: true }` so definitive Chrome rejections mark only that item `failed` without blocking subsequent operations (`H01`), while `bookmarks.remove` / `removeTree` on already-deleted Chrome nodes complete as idempotent success (`M02`).
+  - Coalesced user title/URL/folder edits into `failed` and `review` creates (`H02`), added explicit **"Create in Chrome"** re-send (`requeueReviewedCreate`) for unfound timed-out creates (`H03`), surfaced real folder `childCount` and `flush` counts (`M03`), and fixed **"Claim Bookmarks"** (`paired_profile_id`) to preserve live notes, highlights, tags, watches, baselines, and snapshots (`H05`).
+- **H04 · x64 Docking HWND Resolution (`app/src/backend/docking.js`)**: Fixed x64 `PROCESSENTRY32.th32ParentProcessID` offset (`24 → 32`), excluded `Chrome-Band Preview` child windows, and removed title-only HWND fallbacks so Explorer windows are never matched.
+- **H08, H09, H10 & L03 · Scanner Accuracy & Unread Persistence**:
+  - Restricted regex selector fallback to lone `#id` / `.class` / `tag` / `tag.class` selectors and parsed chained CSS selectors for closed pages via `DOMParser` in the Chrome Offscreen Document (`H08`), while blocking public pages from redirecting auto-discovered RSS feeds to private-network hosts (`L03`).
+  - Keyed `watch_baselines` by `(item_id, config_key)` with automatic SQLite table migration so temporary feed/source fallbacks never swallow updates (`H09`).
+  - Decoupled `snooze_until` from `watch_status` and made unread `'updated'` status sticky across transient HTTP errors and snoozes until explicitly marked seen (`H10`), surfacing HTTP/health errors independently via `isScannerEntryBroken`.
+- **H11, M01, M04, M06–M13, L01–L04 & P1–P8 · Chrome Compatibility, Privacy, Performance & Lean Cleanup**:
+  - Added Chrome 134+ `folderType` (`bookmarks-bar` / `other` + `syncing`) root discovery (`H11`), fixed initial `bootstrap` vs. scoped-refresh race (`M01`), avoided persisting fallback ports on transient `EADDRINUSE` (`M04`), and skipped unchanged SQLite writes during bookmark tree sync (`M06`).
+  - Routed all non-`data:` favicons exclusively through the local `/favicon` cache without wildcard CORS and gated by known saved/live domains (`M07`, `L02`), added `"incognito": "not_allowed"` to the extension manifest (`M08`), and aligned `docs/privacypolicy.html` with local stash snapshot/favicon caching (`M12`).
+  - Added incremental semantic index sync with attached item tags (`M09`), 120 ms debounced search with a 300-row render cap (`M10`), truthful tab-close outcome toasts (`M11`), keyboard-focusable `<button>` link rows + `Shift+F10` context menus (`L01`), manifest version consistency enforcement + release test gate + Windows CI workflow (`L04`, `M13`), and removed ~440 lines of dead helpers and duplicate assets (`P1`–`P8`).
+
+### Fixed
+- **Windows Desktop Docking (`app/src/backend/docking.js`)**:
+  - Fixed Windows AppBar `HWND` discovery under TinyJS `v0.83.1` where `launcher.exe` (parent PID) owns the Win32 WebView2 window while `chrome-band.exe` runs the backend: `WindowsAppBarFFI.findMainHwnd()` now collects the process-family PIDs via `CreateToolhelp32Snapshot`, reads UTF-16LE window titles via `FindWindowExW` / `GetWindowTextW` (preserving Unicode `—` and `·` telemetry titles), and excludes `Chrome_WidgetWin_*` / `MozillaWindowClass` browser windows and child `Offline Reader` windows.
+  - Fixed Floating Edge-Snap (`float-left` / `float-right`) and AppBar fallback on TinyJS `v0.83.1` by querying `app.screens()` / `app.screenAt(x, y)` directly on the backend `TinyApp` instance (with legacy `app.system.screens()` fallback) and adding safe `380 × 760` center restoration when undocking without prior saved bounds.
+
 ## [0.8.5] - 2026-12-24
 
 ### Changed

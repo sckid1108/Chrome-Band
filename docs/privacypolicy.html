@@ -364,7 +364,7 @@
             </tr>
             <tr>
               <td>Host permissions (<code>127.0.0.1</code>, <code>http://*/*</code>, <code>https://*/*</code>)</td>
-              <td>Connect to your local Chrome-Band desktop app on <code>127.0.0.1</code> and, only for URLs you explicitly choose to watch or archive, fetch page content directly from your device to that website.</td>
+              <td>Connect to your local Chrome-Band desktop app on <code>127.0.0.1</code> and, for URLs you stash, save, or watch (when Offline Mode is off), fetch page content and direct site icons locally on your device.</td>
             </tr>
           </tbody>
         </table>
@@ -374,21 +374,23 @@
     <section class="policy-section">
       <h2>4. Direct Connections Initiated by You</h2>
       <p>
-        While Chrome-Band never sends data to the developer or any third-party analytics/telemetry service, certain optional features
-        make direct requests from your computer to the websites you saved:
+        While Chrome-Band never sends data to the developer or any third-party analytics/telemetry service, certain local features
+        make direct requests from your computer to the websites you save:
       </p>
       <ul>
         <li>
-          <strong>URL Update Scanner &amp; Offline Reader:</strong> When you explicitly watch a URL or click refresh in the Offline Reader,
-          Chrome-Band fetches that specific URL directly from your machine to detect updates or save a local offline copy.
+          <strong>Stashed Links, URL Update Scanner &amp; Offline Reader:</strong> When you stash a link to Tab Inbox, explicitly watch a URL,
+          or click refresh in the Offline Reader, Chrome-Band fetches that specific URL directly from your machine to cache a local offline
+          copy (link-rot protection) or detect updates.
         </li>
         <li>
           <strong>Offline Mode (Zero Background Network):</strong> You can enable <em>Offline Mode (Zero Background Network)</em> in
-          Chrome-Band Settings at any time to block all automatic background fetches.
+          Chrome-Band Settings at any time to block all automatic background page and favicon fetches.
         </li>
         <li>
-          <strong>Favicons &amp; Link-Health Checks:</strong> Third-party favicon lookups and automatic background link-health audits are
-          <strong>disabled by default</strong>. Private/local network hostnames are never queried externally.
+          <strong>Favicons &amp; Link-Health Checks:</strong> For public domains in your tabs or library (when Offline Mode is off), Chrome-Band
+          fetches and caches the site's own <code>/favicon.ico</code> directly on disk. Third-party favicon lookups and automatic background
+          link-health audits are <strong>disabled by default</strong>, and private/local network hostnames are never queried externally.
         </li>
       </ul>
     </section>

@@ -392,7 +392,11 @@ $('refreshSnapBtn')?.addEventListener('click', async () => {
   const targetId = activeData.item.id;
   showToast('Refreshing offline snapshot…', 'warning');
   try {
-    const cap = await tiny.api.call('captureItemSnapshot', { itemId: targetId, background: false });
+    const cap = await tiny.api.call('captureItemSnapshot', {
+      itemId: targetId,
+      background: false,
+      allowNetworkInOffline: true,
+    });
     if (myGen !== loadGen || activeData?.item?.id !== targetId) return;
     activeData.snapshots = cap.snapshots || [];
     $('readerMeta').textContent = `${activeData.item.domain || activeData.item.url} · ${activeData.snapshots.length} snapshot(s)`;

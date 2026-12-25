@@ -5,9 +5,10 @@
   "size": "380x760",
   "minSize": "340x480",
   "id": "com.chromeband.app",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "minTinyjsVersion": "0.83.1",
   "portable": true,
+  "api": { "disable": ["*"], "origins": { "file://*": "all" } },
   "windowPlacement": true,
   "debug": true
 }
