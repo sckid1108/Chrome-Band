@@ -48,6 +48,9 @@ export class ExtensionBridge {
     // Single-owner extension session state (R02 + C01)
     this.activeSocket = null;
     this.unverifiedSockets = new Set();
+    this.verifyingSockets = new Map();
+    this.nextVerifyId = 1;
+    this.profileVerifyTimeoutMs = 2500;
     this.activeProfileId = null;
     this.connectionEpoch = 0;
     this.snapshotGen = 0;
@@ -123,6 +126,7 @@ export class ExtensionBridge {
       this.activeSocket = null;
     }
     this.activeProfileId = null;
+    this._clearAllVerifyingSockets();
     for (const ws of this.unverifiedSockets) {
       try { ws.close(); } catch {}
     }
@@ -156,6 +160,7 @@ export class ExtensionBridge {
     }
     this.activeProfileId = null;
     this.connectionEpoch++;
+    this._clearAllVerifyingSockets();
     for (const ws of Array.from(this.unverifiedSockets)) {
       try { ws.close(code, reason); } catch {}
     }
@@ -419,12 +424,89 @@ export class ExtensionBridge {
     this.onStateChange(this.getLiveState());
   }
 
+  _clearVerifyingSocket(ws) {
+    const entry = this.verifyingSockets.get(ws);
+    if (entry) {
+      clearTimeout(entry.timer);
+      this.verifyingSockets.delete(ws);
+    }
+  }
+
+  _clearAllVerifyingSockets() {
+    for (const entry of this.verifyingSockets.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.verifyingSockets.clear();
+  }
+
+  _rejectProfileMismatch(ws, existingProfileId, incomingProfileId) {
+    this._clearVerifyingSocket(ws);
+    this.pendingProfileConflict = {
+      existingProfileId,
+      incomingProfileId,
+      detectedAt: Date.now(),
+    };
+    this.unverifiedSockets.delete(ws);
+    this._safeSend(ws, {
+      type: 'error',
+      code: 'PROFILE_MISMATCH',
+      message: 'Another Chrome profile is already paired with Chrome-Band. Confirm profile switch in Chrome-Band.',
+    });
+    try { ws.close(4009, 'Profile mismatch'); } catch {}
+    this.onStateChange(this.getLiveState());
+  }
+
+  _activateVerifiedHelloSocket(ws, incomingProfile, extensionVersion = '0.1.0', bufferedSnapshot = null) {
+    this._clearVerifyingSocket(ws);
+    this.pendingProfileConflict = null;
+    if (this.activeSocket !== ws) {
+      this._promoteSocketToActive(ws, incomingProfile);
+    } else {
+      this.activeProfileId = incomingProfile;
+    }
+    this.liveState.extensionVersion = extensionVersion || '0.1.0';
+    this.liveState.profileId = this.activeProfileId;
+    if (bufferedSnapshot) {
+      this._updateLiveTabs(bufferedSnapshot);
+    } else {
+      this.onStateChange(this.getLiveState());
+    }
+    Promise.resolve(this.onExtensionConnected()).catch(() => {});
+  }
+
+  _beginSameProfileVerification(ws, helloMsg, pairedProfile, incomingProfile) {
+    this._clearVerifyingSocket(ws);
+    const rpcId = `__cb_verify_profile_${this.nextVerifyId++}`;
+    const timer = setTimeout(() => {
+      if (!this.verifyingSockets.has(ws)) return;
+      this._rejectProfileMismatch(ws, pairedProfile, incomingProfile);
+    }, this.profileVerifyTimeoutMs);
+    this.verifyingSockets.set(ws, {
+      rpcId,
+      timer,
+      pairedProfile,
+      incomingProfile,
+      extensionVersion: helloMsg.version || '0.1.0',
+      bufferedSnapshot: null,
+    });
+    const sent = this._safeSend(ws, {
+      type: 'rpc.call',
+      id: rpcId,
+      action: 'bookmarks.getTree',
+      payload: {},
+    });
+    if (!sent) {
+      this._rejectProfileMismatch(ws, pairedProfile, incomingProfile);
+    }
+  }
+
   _handleWsOpen(ws) {
     // C01: Always keep new sockets unverified until a non-empty hello.profileId is validated!
     this.unverifiedSockets.add(ws);
   }
 
   _handleWsClose(ws) {
+    this._clearVerifyingSocket(ws);
     this.unverifiedSockets.delete(ws);
     this._rejectPendingRpcs(ws, 'Extension socket closed');
     if (this.activeSocket === ws) {
@@ -456,6 +538,42 @@ export class ExtensionBridge {
       return;
     }
 
+    // Pre-activation same-profile verification response (socket remains unverified until tree matches!)
+    const verifying = this.verifyingSockets.get(ws);
+    if (verifying && ws !== this.activeSocket) {
+      if (msg.type === 'tabs.snapshot') {
+        verifying.bufferedSnapshot = msg;
+        return;
+      }
+      if (msg.type === 'rpc.result' && msg.id === verifying.rpcId) {
+        this._clearVerifyingSocket(ws);
+        const currentPaired = this.db.getSetting('paired_profile_id', '');
+        if (this.activeSocket !== null || (currentPaired && currentPaired !== verifying.pairedProfile)) {
+          this._rejectProfileMismatch(ws, currentPaired || verifying.pairedProfile, verifying.incomingProfile);
+          return;
+        }
+        const check =
+          msg.ok && Array.isArray(msg.result) && typeof this.db.verifySameChromeProfileByBookmarks === 'function'
+            ? this.db.verifySameChromeProfileByBookmarks(verifying.pairedProfile, msg.result)
+            : { match: false };
+        if (check?.match) {
+          this.db.rebindPairedProfileIdAtomic(verifying.pairedProfile, verifying.incomingProfile, {
+            matchStats: check,
+          });
+          this._activateVerifiedHelloSocket(
+            ws,
+            verifying.incomingProfile,
+            verifying.extensionVersion,
+            verifying.bufferedSnapshot
+          );
+          this.onDataChange('bookmarks');
+        } else {
+          this._rejectProfileMismatch(ws, verifying.pairedProfile, verifying.incomingProfile);
+        }
+        return;
+      }
+    }
+
     // Handshake: require non-empty profileId and verify single-profile ownership BEFORE activating (C01).
     if (msg.type === 'hello') {
       const incomingProfile = String(msg.profileId || '').trim();
@@ -463,6 +581,7 @@ export class ExtensionBridge {
 
       if (!incomingProfile) {
         // Reject anonymous hello — never activate an unidentified socket!
+        this._clearVerifyingSocket(ws);
         this.unverifiedSockets.delete(ws);
         this._safeSend(ws, {
           type: 'error',
@@ -478,33 +597,23 @@ export class ExtensionBridge {
         // ownerless remote-ID operations stay quarantined in 'review' and are NEVER replayed onto the first connecting profile!
         this.db.pairInitialProfileAtomic(incomingProfile);
       } else if (pairedProfile !== incomingProfile) {
+        // If pairedProfile is NOT currently connected and has mirrored bookmarks, run a bounded read-only
+        // pre-activation bookmark-tree check so a reinstalled / Chrome Web Store extension in the SAME
+        // Chrome profile seamlessly rebinds without modifying the extension or losing bookmark metadata!
+        const canVerifyReinstall =
+          this.activeSocket === null &&
+          typeof this.db.countMirroredBookmarksForProfile === 'function' &&
+          this.db.countMirroredBookmarksForProfile(pairedProfile) > 0;
+        if (canVerifyReinstall) {
+          this._beginSameProfileVerification(ws, msg, pairedProfile, incomingProfile);
+          return;
+        }
         // Different Chrome profile attempted to connect! Reject and surface confirmation conflict.
-        this.pendingProfileConflict = {
-          existingProfileId: pairedProfile,
-          incomingProfileId: incomingProfile,
-          detectedAt: Date.now(),
-        };
-        this.unverifiedSockets.delete(ws);
-        this._safeSend(ws, {
-          type: 'error',
-          code: 'PROFILE_MISMATCH',
-          message: 'Another Chrome profile is already paired with Chrome-Band. Confirm profile switch in Settings.',
-        });
-        try { ws.close(4009, 'Profile mismatch'); } catch {}
-        this.onStateChange(this.getLiveState());
+        this._rejectProfileMismatch(ws, pairedProfile, incomingProfile);
         return;
       }
 
-      this.pendingProfileConflict = null;
-      if (this.activeSocket !== ws) {
-        this._promoteSocketToActive(ws, incomingProfile);
-      } else {
-        this.activeProfileId = incomingProfile;
-      }
-      this.liveState.extensionVersion = msg.version || '0.1.0';
-      this.liveState.profileId = this.activeProfileId;
-      this.onStateChange(this.getLiveState());
-      Promise.resolve(this.onExtensionConnected()).catch(() => {});
+      this._activateVerifiedHelloSocket(ws, incomingProfile, msg.version || '0.1.0');
       return;
     }
 

@@ -118,7 +118,7 @@ Your token is saved permanently on both sides so Chrome-Band **auto-pairs automa
 ## Development & Testing
 
 ```bash
-# Run the full automated regression suite (61 tests)
+# Run the full automated regression suite (62 tests)
 pnpm test
 
 # Run the live WebView2 + txiki.js end-to-end desktop test suite (TinyJS v0.85.0)

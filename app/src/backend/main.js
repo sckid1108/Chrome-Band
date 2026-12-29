@@ -21,7 +21,7 @@ let soundLibrary = null;
 let appRef = null;
 let tokenFilePath = null;
 let resolvedDataDir = '';
-let resolvedAppVersion = '0.8.7';
+let resolvedAppVersion = '0.8.8';
 let activePreviewWinId = null;
 let lastPreviewSpec = null;
 let previewSeq = 0;
@@ -32,6 +32,38 @@ let shutdownPromise = null;
 const crashRecoveryHistory = new Map(); // windowId -> timestamps[]
 const pendingOfflineAi = new Map();
 let offlineAiSeq = 1;
+
+// TinyJS v0.85.0+/v0.86.0: When `onError` is exported, TinyJS's runtime installs a fatal
+// `unhandledrejection` handler unless `event.preventDefault()` was already called by the app.
+// Guard non-fatal background rejections here and record them in `./data/logs/errors.log` instead of exiting.
+if (typeof globalThis !== 'undefined' && typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener('unhandledrejection', (ev) => {
+    try {
+      ev.preventDefault();
+    } catch {
+      // ignore
+    }
+    const reason = ev?.reason;
+    if (resolvedDataDir) {
+      const allowOverride = Boolean(
+        typeof tjs !== 'undefined' &&
+          (tjs.env?.CHROME_BAND_DATA_DIR || tjs.env?.TINYJS_TEST === '1')
+      );
+      appendPortableErrorLog(
+        resolvedDataDir,
+        {
+          time: Date.now(),
+          fatal: false,
+          source: 'unhandledrejection',
+          name: String(reason?.name || 'UnhandledRejection'),
+          message: String(reason?.message || reason || 'Unhandled promise rejection'),
+          stack: String(reason?.stack || ''),
+        },
+        { allowAppDataOverride: allowOverride }
+      ).catch(() => {});
+    }
+  });
+}
 
 // v4 M04: Reusable atomic single-flight initializer.
 // Resources are created in a temporary context, cleaned up completely on failure,
@@ -427,7 +459,7 @@ const backendInitializer = createSingleFlightInitializer({
     const appInfo = targetApp && typeof targetApp.info === 'function'
       ? await targetApp.info().catch(() => null)
       : null;
-    const localAppVersion = String(appInfo?.version || '0.8.7');
+    const localAppVersion = String(appInfo?.version || '0.8.8');
     ctx.appVersion = localAppVersion;
 
     const localBridge = new ExtensionBridge({
@@ -514,7 +546,7 @@ const backendInitializer = createSingleFlightInitializer({
           ],
         });
         if (localDb.getSetting('hide_on_close', 'true') === 'true') {
-          await targetApp.setHideOnClose(true);
+          await Promise.resolve(targetApp.setHideOnClose(true)).catch(() => {});
         }
         localDocking?.applySavedModeOnStartup();
       } catch {
@@ -531,7 +563,7 @@ const backendInitializer = createSingleFlightInitializer({
     chromeMemory = ctx.chromeMemory;
     tokenFilePath = ctx.tokenFilePath;
     resolvedDataDir = ctx.resolvedDataDir;
-    resolvedAppVersion = ctx.appVersion || '0.8.7';
+    resolvedAppVersion = ctx.appVersion || '0.8.8';
   },
   cleanup: cleanupInitContext,
 });
@@ -1696,7 +1728,7 @@ export const api = {
   async setHideOnClose({ enabled }, app) {
     await ensureInitialized(app);
     db.setSetting('hide_on_close', enabled ? 'true' : 'false');
-    await app.setHideOnClose(!!enabled).catch(() => {});
+    await Promise.resolve(app.setHideOnClose(!!enabled)).catch(() => {});
     return { hideOnClose: !!enabled };
   },
 

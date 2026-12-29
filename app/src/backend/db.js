@@ -2090,6 +2090,115 @@ export class ChromeBandDB {
     });
   }
 
+  countMirroredBookmarksForProfile(profileId) {
+    const owner = String(profileId || '').trim();
+    if (!owner) return 0;
+    const row = this._one(
+      "SELECT COUNT(*) AS c FROM items WHERE space = 'bookmark' AND owner_profile_id = ? AND chrome_bookmark_id IS NOT NULL",
+      owner
+    );
+    return Number(row?.c || 0);
+  }
+
+  // Desktop-side extension reinstall / Web Store migration check:
+  // Verifies whether an incoming Chrome bookmark tree belongs to the exact same Chrome profile
+  // whose extension storage regenerated a new random `cb_profile_id` (requires high exact Chrome ID + canonical URL overlap).
+  verifySameChromeProfileByBookmarks(pairedProfileId, incomingTreeNodes) {
+    const owner = String(pairedProfileId || '').trim();
+    if (!owner) return { match: false, reason: 'missing-owner' };
+    const validated = validateAndIndexChromeBookmarkTree(incomingTreeNodes);
+    if (!validated.ok) {
+      return { match: false, reason: validated.reason || 'invalid-tree' };
+    }
+
+    const mirroredRows = this._all(
+      "SELECT chrome_bookmark_id, url, canonical_url FROM items WHERE space = 'bookmark' AND owner_profile_id = ? AND chrome_bookmark_id IS NOT NULL",
+      owner
+    );
+    const existingCount = mirroredRows.length;
+    if (existingCount === 0) {
+      return { match: false, reason: 'no-mirrored-bookmarks', existingCount: 0, incomingCount: 0, exactMatches: 0 };
+    }
+
+    const liveCanonicalById = new Map();
+    const walk = (nodes) => {
+      for (const n of nodes || []) {
+        if (!n || typeof n !== 'object') continue;
+        if (n.id != null && typeof n.url === 'string' && n.url.trim()) {
+          const rawUrl = n.url.trim();
+          liveCanonicalById.set(String(n.id), canonicalizeUrl(rawUrl) || rawUrl);
+        }
+        if (Array.isArray(n.children)) walk(n.children);
+      }
+    };
+    walk(incomingTreeNodes);
+
+    const incomingCount = liveCanonicalById.size;
+    if (incomingCount === 0) {
+      return { match: false, reason: 'incoming-empty', existingCount, incomingCount: 0, exactMatches: 0 };
+    }
+
+    let exactMatches = 0;
+    for (const row of mirroredRows) {
+      const id = String(row.chrome_bookmark_id || '');
+      if (!id || !liveCanonicalById.has(id)) continue;
+      const expectedCanon = row.canonical_url || canonicalizeUrl(row.url) || String(row.url || '').trim();
+      if (liveCanonicalById.get(id) === expectedCanon) {
+        exactMatches++;
+      }
+    }
+
+    const existingRatio = exactMatches / existingCount;
+    const incomingRatio = exactMatches / incomingCount;
+    const isSame =
+      existingCount < 3
+        ? incomingCount === existingCount && exactMatches === existingCount
+        : exactMatches >= 3 && existingRatio >= 0.8 && incomingRatio >= 0.5;
+
+    return {
+      match: isSame,
+      reason: isSame ? 'verified-same-bookmark-tree' : 'bookmark-tree-mismatch',
+      existingCount,
+      incomingCount,
+      exactMatches,
+      existingRatio,
+      incomingRatio,
+    };
+  }
+
+  // Atomically updates `paired_profile_id` and rebinds `owner_profile_id` across bookmark items, folders,
+  // and queued sync operations when a reinstalled extension in the verified same Chrome profile connects.
+  rebindPairedProfileIdAtomic(prevProfileId, nextProfileId, { matchStats = null } = {}) {
+    const prev = String(prevProfileId || '').trim();
+    const next = String(nextProfileId || '').trim();
+    if (!prev || !next) throw new Error('Both previous and next profile IDs are required');
+    if (prev === next) return { rebound: false, pairedProfileId: next };
+    const now = Date.now();
+    return this._tx(() => {
+      this.setSetting('paired_profile_id', next);
+      this._run("UPDATE items SET owner_profile_id = ? WHERE space = 'bookmark' AND owner_profile_id = ?", next, prev);
+      this._run("UPDATE folders SET owner_profile_id = ? WHERE space = 'bookmark' AND owner_profile_id = ?", next, prev);
+      this._run('UPDATE sync_queue SET owner_profile_id = ?, updated_at = ? WHERE owner_profile_id = ?', next, now, prev);
+      this.setSetting('bookmark_quarantine_json', '');
+      const detail = matchStats
+        ? `Rebound reinstalled extension profile ${prev} -> ${next} (${matchStats.exactMatches}/${matchStats.existingCount} exact ID+URL matches)`
+        : `Rebound reinstalled extension profile ${prev} -> ${next}`;
+      this._run(
+        `INSERT INTO sync_resolution_log (id, sync_op_id, owner_profile_id, op, payload_json, prior_status, action, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'rebound_same_profile', ?, ?)`,
+        newId('sres'),
+        0,
+        next,
+        'profile.rebind',
+        JSON.stringify({ previousProfileId: prev, nextProfileId: next, ...(matchStats || {}) }),
+        'paired',
+        detail.slice(0, 300),
+        now
+      );
+      return { rebound: true, previousProfileId: prev, pairedProfileId: next };
+    });
+  }
+
   // ── Chrome Bookmark Tree Authoritative Reconciliation (C01 + H01 + H02) ────
 
   syncChromeBookmarkTree(

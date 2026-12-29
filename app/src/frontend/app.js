@@ -302,17 +302,32 @@ function renderHeaderAndCounts() {
   const dot = $('bridgeDot');
   const label = $('bridgeStatusLabel');
   const modalBadge = $('modalBridgeBadge');
+  const conflict = state.live?.profileConflict || null;
 
   if (state.live?.connected) {
     dot.className = 'inline-block w-2 h-2 rounded-full bg-success';
     label.textContent = `Chrome connected · ${liveCount} open tabs`;
     modalBadge.textContent = 'Connected';
     modalBadge.className = 'badge badge-xs badge-success';
+  } else if (conflict) {
+    dot.className = 'inline-block w-2 h-2 rounded-full bg-error';
+    label.textContent = 'Profile conflict · Confirm switch below';
+    modalBadge.textContent = 'Profile Conflict';
+    modalBadge.className = 'badge badge-xs badge-error';
   } else {
     dot.className = 'inline-block w-2 h-2 rounded-full bg-warning';
     label.textContent = `Bridge :${state.settings.bridgePort} · Click to pair`;
     modalBadge.textContent = 'Disconnected';
     modalBadge.className = 'badge badge-xs badge-warning';
+  }
+
+  const topBanner = $('topProfileConflictBanner');
+  if (topBanner) {
+    const showBanner = !state.live?.connected && !!conflict;
+    topBanner.classList.toggle('hidden', !showBanner);
+    if (showBanner && $('topProfileConflictText')) {
+      $('topProfileConflictText').textContent = `Different Chrome profile (${conflict.incomingProfileId}) tried to pair.`;
+    }
   }
 
   $('footerSummary').textContent = `${state.inboxItems.length} stashed · ${state.bookmarkItems.length} bookmarks · port ${state.settings.bridgePort}`;
@@ -3756,18 +3771,23 @@ $('privacyOfflineToggle')?.addEventListener('change', savePrivacyFromSettings);
 $('privacyThirdPartyFaviconToggle')?.addEventListener('change', savePrivacyFromSettings);
 $('privacyBgHealthToggle')?.addEventListener('change', savePrivacyFromSettings);
 
-$('confirmProfileSwitchBtn')?.addEventListener('click', async () => {
+async function handleConfirmProfileSwitch() {
   const incoming = state.live?.profileConflict?.incomingProfileId;
   if (!incoming) return;
   try {
     await tiny.api.call('confirmProfileReplacement', { profileId: incoming });
     showToast('Profile updated — Chrome extension will reconnect shortly');
-    $('settingsModal').close();
+    if ($('settingsModal')?.open) $('settingsModal').close();
     await refreshBootstrap();
   } catch (err) {
     showToast(String(err?.message || err), 'error');
+    if (!$('settingsModal')?.open) openSettingsModal();
   }
-});
+}
+
+$('confirmProfileSwitchBtn')?.addEventListener('click', handleConfirmProfileSwitch);
+$('topSwitchProfileBtn')?.addEventListener('click', handleConfirmProfileSwitch);
+$('topInspectConflictBtn')?.addEventListener('click', openSettingsModal);
 
 // v4 M03: Only close modal and report success when backend explicitly confirms approval applied.
 $('confirmLargeRemovalBtn')?.addEventListener('click', async () => {

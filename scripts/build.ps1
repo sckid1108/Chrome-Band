@@ -4,6 +4,7 @@ param(
   [string]$OutDir = '',
   [switch]$SkipCss,
   [switch]$SkipTests,
+  [switch]$SkipExtension,
   [string]$StageDistDir = ''
 )
 
@@ -33,8 +34,11 @@ if (-not $StageDistDir) {
   $pkgVer = (Get-Content -Path (Join-Path $repoRoot 'package.json') -Raw | ConvertFrom-Json).version
   $appVer = (Get-Content -Path (Join-Path $appDir 'tinyjs.json') -Raw | ConvertFrom-Json).version
   $extVer = (Get-Content -Path (Join-Path $repoRoot 'extension\manifest.json') -Raw | ConvertFrom-Json).version
-  if (($pkgVer -ne $appVer) -or ($pkgVer -ne $extVer)) {
-    throw "Version mismatch across manifests: package.json=$pkgVer, app/tinyjs.json=$appVer, extension/manifest.json=$extVer"
+  if ($pkgVer -ne $appVer) {
+    throw "Version mismatch across desktop manifests: package.json=$pkgVer, app/tinyjs.json=$appVer"
+  }
+  if ([version]$pkgVer -lt [version]$extVer) {
+    throw "Extension manifest version ($extVer) cannot exceed desktop version ($pkgVer)"
   }
   if ($Mode -eq 'release' -and (-not $SkipTests) -and $env:CHROME_BAND_SKIP_TESTS -ne '1') {
     Write-Host "==> Running regression test suite before release build (M13)..."
@@ -55,8 +59,10 @@ if (-not $SkipCss -and -not $StageDistDir) {
   try {
     pnpm run css:app
     Assert-ExitZero 'pnpm run css:app'
-    pnpm run css:ext
-    Assert-ExitZero 'pnpm run css:ext'
+    if (-not $SkipExtension) {
+      pnpm run css:ext
+      Assert-ExitZero 'pnpm run css:ext'
+    }
   } finally {
     Pop-Location
   }
@@ -176,10 +182,12 @@ try {
       throw "Staged build verification failed: missing or empty required resource $rel"
     }
   }
-  foreach ($rel in $declaredExtensionFiles) {
-    $full = Join-Path $repoExt $rel
-    if (-not (Test-Path $full) -or (Get-Item $full).Length -le 0) {
-      throw "Staged build verification failed: missing or empty declared extension file $rel"
+  if (-not $SkipExtension) {
+    foreach ($rel in $declaredExtensionFiles) {
+      $full = Join-Path $repoExt $rel
+      if (-not (Test-Path $full) -or (Get-Item $full).Length -le 0) {
+        throw "Staged build verification failed: missing or empty declared extension file $rel"
+      }
     }
   }
   if (Test-Path (Join-Path $stagedDist 'data')) {
@@ -229,9 +237,11 @@ try {
     @{ Name = 'chrome-band.exe'; Target = $targetExe; Pending = $pendingExe; Backup = $oldExe; IsDir = $false; PriorSha256 = $priorExeHash },
     @{ Name = 'launcher.exe'; Target = $targetLauncher; Pending = $pendingLauncher; Backup = $oldLauncher; IsDir = $false; PriorSha256 = $priorLauncherHash },
     @{ Name = 'app-files'; Target = $targetAppFiles; Pending = $pendingAppFiles; Backup = $oldAppFiles; IsDir = $true; PriorSha256 = '' },
-    @{ Name = 'resources'; Target = $targetRes; Pending = $pendingRes; Backup = $oldRes; IsDir = $true; PriorSha256 = '' },
-    @{ Name = 'extension'; Target = $targetExt; Pending = $pendingExt; Backup = $oldExt; IsDir = $true; PriorSha256 = '' }
+    @{ Name = 'resources'; Target = $targetRes; Pending = $pendingRes; Backup = $oldRes; IsDir = $true; PriorSha256 = '' }
   )
+  if (-not $SkipExtension) {
+    $swapPlan += @{ Name = 'extension'; Target = $targetExt; Pending = $pendingExt; Backup = $oldExt; IsDir = $true; PriorSha256 = '' }
+  }
 
   try {
     # M02 (Review v4): Under the destination lock, refuse publication if an unresolved swap journal already exists!
@@ -271,14 +281,16 @@ try {
     Copy-Item -Path $stagedLauncher -Destination $pendingLauncher -Force
     Copy-Item -Path $stagedAppFiles -Destination $pendingAppFiles -Recurse -Force
     Copy-Item -Path $stagedRes -Destination $pendingRes -Recurse -Force
-    # Copy ONLY declared extension runtime files (never stray archives or .input.css!)
-    New-Item -ItemType Directory -Force -Path $pendingExt | Out-Null
-    foreach ($rel in $declaredExtensionFiles) {
-      $srcFile = Join-Path $repoExt $rel
-      $dstFile = Join-Path $pendingExt $rel
-      $dstDir = Split-Path -Path $dstFile -Parent
-      if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
-      Copy-Item -Path $srcFile -Destination $dstFile -Force
+    if (-not $SkipExtension) {
+      # Copy ONLY declared extension runtime files (never stray archives or .input.css!)
+      New-Item -ItemType Directory -Force -Path $pendingExt | Out-Null
+      foreach ($rel in $declaredExtensionFiles) {
+        $srcFile = Join-Path $repoExt $rel
+        $dstFile = Join-Path $pendingExt $rel
+        $dstDir = Split-Path -Path $dstFile -Parent
+        if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+        Copy-Item -Path $srcFile -Destination $dstFile -Force
+      }
     }
 
     # M05 (Review v3) + M02 (Review v4): Persist swap journal BEFORE the first rename

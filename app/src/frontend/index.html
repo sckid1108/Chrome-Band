@@ -101,6 +101,15 @@
   <!-- Contextual Sub-Toolbar (Filters / View Actions) -->
   <div id="subToolbar" class="bg-base-200/80 border-b border-base-300 px-3 py-1.5 flex flex-wrap items-center gap-1.5 shrink-0 empty:hidden"></div>
 
+  <!-- Top-Level Profile Conflict Banner (shown immediately if a different Chrome profile tries to pair) -->
+  <div id="topProfileConflictBanner" class="hidden bg-warning/15 border-b border-warning/40 px-3 py-2 flex items-center justify-between gap-2 text-[11px] shrink-0">
+    <span id="topProfileConflictText" class="leading-snug flex-1 min-w-0">Another Chrome profile tried to pair with Chrome-Band.</span>
+    <div class="flex items-center gap-1 shrink-0">
+      <button id="topSwitchProfileBtn" type="button" class="btn btn-warning btn-xs h-6 min-h-0 px-2" title="Switch Chrome-Band to this Chrome profile (safely archives the previous profile's bookmark mirror)">Switch Profile</button>
+      <button id="topInspectConflictBtn" type="button" class="btn btn-ghost btn-xs h-6 min-h-0 px-1.5" title="Open Settings to inspect profile details and sync queue">Settings</button>
+    </div>
+  </div>
+
   <!-- Scrollable Band Content -->
   <main id="contentArea" class="flex-1 overflow-y-auto band-scroll p-2.5 space-y-2"></main>
 

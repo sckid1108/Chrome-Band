@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-28
+
+### Fixed & Hardened (Desktop-Only Extension Pairing Continuity & TinyJS `v0.86.0` Runtime Safety)
+- **Seamless Reinstalled / Web Store Extension Pairing Continuity (`app/src/backend/db.js`, `app/src/backend/bridge.js`)**:
+  - Fixed a pairing rejection (`4009 Profile mismatch`) that occurred when the Chrome MV3 extension was reinstalled, reloaded, or installed from the Chrome Web Store in the **same Chrome profile** (generating a fresh `cb_profile_id` in `chrome.storage.local` while `chrome-band.sqlite` held the prior `paired_profile_id`) — with **zero Chrome extension modifications required**.
+  - When the previously paired extension socket is offline and an authenticated socket connects with a new `profileId`, `ExtensionBridge` keeps the socket unverified and runs a bounded pre-activation read-only `bookmarks.getTree` verification (`verifySameChromeProfileByBookmarks`).
+  - When the Chrome bookmark tree proves the same Chrome profile (`>=80%` exact `(chrome_bookmark_id, canonical_url)` overlap), `rebindPairedProfileIdAtomic` atomically rebinds `paired_profile_id` and `owner_profile_id` across mirrored bookmarks, folders, and queued sync ops while preserving 100% of local bookmark notes, tags, watches, and snapshots and logging a `rebound_same_profile` audit entry.
+  - Genuinely different Chrome profiles continue to reject with `4009` (`PROFILE_MISMATCH`) with zero tab/bookmark leakage, and now surface a prominent 1-click **Switch Profile** banner directly below the sub-toolbar (`app/src/frontend/index.html`, `app/src/frontend/app.js`).
+- **TinyJS `v0.86.0` Background Rejection Guard & Desktop-Only Build Flag (`app/src/backend/main.js`, `scripts/build.ps1`)**:
+  - Installed an early `unhandledrejection` guard in `app/src/backend/main.js` that logs non-fatal background promise rejections to `./data/logs/errors.log` instead of triggering TinyJS's fatal `onError` process exit, and normalized synchronous `setHideOnClose` return values.
+  - Added `-SkipExtension` to `scripts/build.ps1` for desktop-only portable updates that leave `./extension` completely untouched, plus regression test #62 in `scripts/test-review-fixes.mjs`.
+
 ## [0.8.7] - 2026-12-28
 
 ### Upgraded & Added (TinyJS `v0.85.0` → `v0.86.0` Adoption)

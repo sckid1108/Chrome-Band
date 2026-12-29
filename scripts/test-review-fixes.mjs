@@ -4555,6 +4555,156 @@ await test('v0.8.7 TinyJS v0.85.0 integration: isolates TINYJS_TEST_DATA strictl
   assert.equal(__getIsWindowVisible(), true);
 });
 
+await test('Desktop pairing continuity: reinstalled extension in same Chrome profile rebinds seamlessly while different Chrome profile rejects with 4009', async () => {
+  const db = new ChromeBandDB(':memory:');
+  const bridge = new ExtensionBridge({ db });
+
+  const makeMockSocket = () => {
+    const sent = [];
+    return {
+      sent,
+      closed: false,
+      closeCode: null,
+      sendText(raw) {
+        sent.push(JSON.parse(raw));
+      },
+      close(code) {
+        this.closed = true;
+        this.closeCode = code;
+      },
+    };
+  };
+
+  // 1. Initial Chrome profile prof_old pairs and mirrors 4 bookmarks + local note/tag + 1 pending sync op
+  const wsOld = attachTestProfile(bridge, 'prof_old');
+  const chromeTreeSameProfile = [
+    {
+      id: '0',
+      children: [
+        {
+          id: '1',
+          parentId: '0',
+          title: 'Bookmarks Bar',
+          children: [
+            { id: '905', parentId: '1', title: 'All About Circuits', url: 'http://www.allaboutcircuits.com/' },
+            { id: '906', parentId: '1', title: 'Digikey', url: 'http://www.digikey.com/' },
+            { id: '907', parentId: '1', title: 'Claude', url: 'https://claude.ai/new' },
+            { id: '908', parentId: '1', title: 'Grok', url: 'https://grok.com/' },
+          ],
+        },
+      ],
+    },
+  ];
+  const syncRes = db.syncChromeBookmarkTree(chromeTreeSameProfile, { ownerProfileId: 'prof_old' });
+  assert.equal(syncRes.ok, true);
+  const digikey = db.getItemByChromeId('906');
+  assert.ok(digikey);
+  db.updateItem(digikey.id, { note: 'Keep power MOSFET favorites', tags: ['electronics'] });
+  db.enqueueSyncOp('bookmarks.update', { id: '906', title: 'DigiKey Electronics' }, { ownerProfileId: 'prof_old' });
+
+  // Old extension is uninstalled/reloaded (socket closes)
+  bridge._handleWsClose(wsOld);
+  assert.equal(bridge.isConnected(), false);
+
+  // 2. Reinstalled / Chrome Web Store extension in the SAME Chrome profile connects with regenerated prof_reinstalled
+  const wsReinstalled = makeMockSocket();
+  bridge._handleWsOpen(wsReinstalled);
+  bridge._handleWsMessage(
+    wsReinstalled,
+    JSON.stringify({ type: 'hello', version: '0.8.7', profileId: 'prof_reinstalled' })
+  );
+
+  // Socket MUST remain unverified (not connected, buffered snapshot withheld) until bookmarks.getTree proves identity!
+  assert.equal(bridge.isConnected(), false);
+  bridge._handleWsMessage(
+    wsReinstalled,
+    JSON.stringify({
+      type: 'tabs.snapshot',
+      windows: [{ id: 1 }],
+      groups: [],
+      tabs: [{ id: 41, windowId: 1, index: 0, url: 'https://reinstalled.example/tab', title: 'Live Tab' }],
+    })
+  );
+  assert.equal(bridge.getLiveState().tabs.length, 0);
+
+  const verifyCall = wsReinstalled.sent.find((m) => m.type === 'rpc.call' && m.action === 'bookmarks.getTree');
+  assert.ok(verifyCall, 'Bridge must request pre-activation bookmarks.getTree verification');
+
+  bridge._handleWsMessage(
+    wsReinstalled,
+    JSON.stringify({ type: 'rpc.result', id: verifyCall.id, ok: true, result: chromeTreeSameProfile })
+  );
+
+  // Same Chrome profile proven (4/4 exact ID+URL matches) -> seamless atomic rebind without archiving/losing metadata!
+  assert.equal(wsReinstalled.closed, false);
+  assert.equal(bridge.isConnected(), true);
+  assert.equal(db.getSetting('paired_profile_id'), 'prof_reinstalled');
+  assert.equal(bridge.activeProfileId, 'prof_reinstalled');
+  assert.equal(bridge.pendingProfileConflict, null);
+  assert.equal(bridge.getLiveState().tabs.length, 1);
+  assert.equal(bridge.getLiveState().tabs[0].url, 'https://reinstalled.example/tab');
+
+  const reboundDigikey = db.getItemByChromeId('906');
+  assert.equal(reboundDigikey.owner_profile_id, 'prof_reinstalled');
+  assert.equal(reboundDigikey.note, 'Keep power MOSFET favorites');
+  assert.deepEqual(reboundDigikey.tags.map((t) => t.name), ['electronics']);
+  assert.equal(db.countSyncOps('prof_reinstalled').pendingOnly, 1);
+  assert.equal(db.listSyncResolutions(5).some((r) => r.action === 'rebound_same_profile'), true);
+
+  // 3. Now disconnect prof_reinstalled and attempt connection from a DIFFERENT Chrome profile (different bookmark tree)
+  bridge._handleWsClose(wsReinstalled);
+  assert.equal(bridge.isConnected(), false);
+
+  const wsDifferent = makeMockSocket();
+  bridge._handleWsOpen(wsDifferent);
+  bridge._handleWsMessage(
+    wsDifferent,
+    JSON.stringify({ type: 'hello', version: '0.8.7', profileId: 'prof_other_browser_profile' })
+  );
+  bridge._handleWsMessage(
+    wsDifferent,
+    JSON.stringify({
+      type: 'tabs.snapshot',
+      windows: [{ id: 9 }],
+      groups: [],
+      tabs: [{ id: 99, windowId: 9, index: 0, url: 'https://intruder.example/tab', title: 'Other Profile Tab' }],
+    })
+  );
+
+  const verifyOther = wsDifferent.sent.find((m) => m.type === 'rpc.call' && m.action === 'bookmarks.getTree');
+  assert.ok(verifyOther);
+  const differentTree = [
+    {
+      id: '0',
+      children: [
+        {
+          id: '1',
+          parentId: '0',
+          title: 'Bookmarks Bar',
+          children: [
+            { id: '905', parentId: '1', title: 'Unrelated Work Portal', url: 'https://work.other.example/' },
+            { id: '12', parentId: '1', title: 'HR Docs', url: 'https://hr.other.example/' },
+          ],
+        },
+      ],
+    },
+  ];
+  bridge._handleWsMessage(
+    wsDifferent,
+    JSON.stringify({ type: 'rpc.result', id: verifyOther.id, ok: true, result: differentTree })
+  );
+
+  // Genuinely different Chrome profile MUST be rejected with 4009 and MUST NOT leak tabs or alter paired_profile_id!
+  assert.equal(wsDifferent.closed, true);
+  assert.equal(wsDifferent.closeCode, 4009);
+  assert.equal(bridge.isConnected(), false);
+  assert.equal(db.getSetting('paired_profile_id'), 'prof_reinstalled');
+  assert.equal(bridge.pendingProfileConflict?.incomingProfileId, 'prof_other_browser_profile');
+  assert.equal(bridge.getLiveState().tabs.length, 0);
+
+  db.close();
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} TEST(S) FAILED (${passed} passed, ${skipped.length} skipped).`);
   process.exit(1);
