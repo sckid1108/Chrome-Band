@@ -10,7 +10,7 @@ import { DesktopBandController } from './docking.js';
 import { ChromeMemoryMonitor } from './chrome-memory.js';
 import { UrlScanner, extractReadableText, looksLikeRawHtml } from './scanner.js';
 import { isStorableUrl, classifyLaunchUrl } from './url.js';
-import { resolveSelfContainedDataDir } from './portable.js';
+import { resolveSelfContainedDataDir, isOsUserProfileAppDataPath } from './portable.js';
 
 let db = null;
 let bridge = null;
@@ -21,7 +21,7 @@ let soundLibrary = null;
 let appRef = null;
 let tokenFilePath = null;
 let resolvedDataDir = '';
-let resolvedAppVersion = '0.8.6';
+let resolvedAppVersion = '0.8.7';
 let activePreviewWinId = null;
 let lastPreviewSpec = null;
 let previewSeq = 0;
@@ -75,6 +75,104 @@ export function createSingleFlightInitializer({ build, publish, cleanup }) {
       inFlight = null;
     },
   };
+}
+
+// TinyJS v0.85.0: Honor TINYJS_TEST_DATA ONLY when running under the dev `tjs` runtime during `tinyjs test`,
+// never in a packaged `chrome-band.exe` build (preserving v4 H04 AppData isolation).
+export function resolveStartupEnvDataDir({ env = {}, exePath = '' } = {}) {
+  const explicit = String(env?.CHROME_BAND_DATA_DIR || '').trim();
+  if (explicit) return explicit;
+  const isDevTjsRuntime = /(?:^|[\\/])tjs(?:\.exe)?$/i.test(String(exePath || '').trim());
+  if (isDevTjsRuntime && String(env?.TINYJS_TEST || '') === '1') {
+    return String(env?.TINYJS_TEST_DATA || '').trim();
+  }
+  return '';
+}
+
+// TinyJS v0.85.0 `onSecondLaunch`: extract background/silent flags and any storable CLI URLs.
+export function parseSecondLaunchDirective(info = {}) {
+  const rawArgs = Array.isArray(info?.args) ? info.args.map((a) => String(a || '').trim()).filter(Boolean) : [];
+  let backgroundOnly = false;
+  const storableUrls = [];
+  for (const arg of rawArgs) {
+    const lower = arg.toLowerCase();
+    if (lower === '--minimized' || lower === '--background' || lower === '--silent') {
+      backgroundOnly = true;
+      continue;
+    }
+    if (/^https?:\/\//i.test(arg) && isStorableUrl(arg)) {
+      storableUrls.push(arg);
+    }
+  }
+  return { backgroundOnly, storableUrls };
+}
+
+// TinyJS v0.85.0 `onError`: format bounded diagnostic log entry for page/crash/backend errors.
+export function formatDiagnosticErrorLine(err = {}) {
+  const ts = new Date(Number(err?.time) || Date.now()).toISOString();
+  const level = err?.fatal ? 'FATAL' : 'ERROR';
+  const source = String(err?.source || 'backend');
+  const winSuffix = err?.window ? `:${String(err.window)}` : '';
+  const name = String(err?.name || '').trim();
+  const msg = String(err?.message || 'Unknown error').trim().slice(0, 1000);
+  const head = name && !msg.startsWith(name) ? `${name}: ${msg}` : msg;
+  const loc = err?.url ? ` @ ${String(err.url)}${err?.line ? `:${err.line}:${err.column ?? 0}` : ''}` : '';
+  const stack = String(err?.stack || '').trim().slice(0, 3000);
+  return `[${ts}] [${level}] [${source}${winSuffix}] ${head}${loc}${stack ? `\n${stack}` : ''}\n`;
+}
+
+const MAX_PORTABLE_ERROR_LOG_BYTES = 256 * 1024;
+
+// Writes strictly inside self-contained `<dataDir>/logs/errors.log` (zero AppData writes, 256 KB rotation).
+export async function appendPortableErrorLog(dataDir, err, { allowAppDataOverride = false, fsOps = null } = {}) {
+  const cleanDir = String(dataDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!cleanDir) return { written: false, reason: 'no-data-dir' };
+  if (!allowAppDataOverride && isOsUserProfileAppDataPath(cleanDir)) {
+    return { written: false, reason: 'refused-appdata' };
+  }
+  const io = fsOps || (typeof tjs !== 'undefined' ? tjs : null);
+  if (!io || typeof io.makeDir !== 'function') return { written: false, reason: 'no-fs' };
+
+  const logsDir = `${cleanDir}/logs`;
+  const logPath = `${logsDir}/errors.log`;
+  const lineBytes = enc.encode(formatDiagnosticErrorLine(err));
+  try {
+    await io.makeDir(logsDir, { recursive: true });
+    let existingBytes = null;
+    try {
+      const st = await io.stat(logPath);
+      if (st && st.size > MAX_PORTABLE_ERROR_LOG_BYTES) {
+        await io.copyFile(logPath, `${logsDir}/errors.1.log`).catch(() => {});
+        existingBytes = new Uint8Array(0);
+      } else {
+        existingBytes = await io.readFile(logPath);
+      }
+    } catch {
+      existingBytes = new Uint8Array(0);
+    }
+    const prev = existingBytes instanceof Uint8Array ? existingBytes : new Uint8Array(existingBytes || 0);
+    const next = new Uint8Array(prev.byteLength + lineBytes.byteLength);
+    next.set(prev, 0);
+    next.set(lineBytes, prev.byteLength);
+    await io.writeFile(logPath, next);
+    return { written: true, logPath };
+  } catch (writeErr) {
+    return { written: false, reason: String(writeErr?.message || writeErr) };
+  }
+}
+
+// TinyJS Windows 11 taskbar overlay badge (`ITaskbarList3::SetOverlayIcon`) for unread Scanner updates.
+export function syncTaskbarUnreadBadge(targetDb = db, targetApp = appRef) {
+  if (!targetDb || !targetApp || typeof targetApp.badge !== 'function') return '';
+  try {
+    const row = targetDb._one("SELECT COUNT(*) AS c FROM items WHERE watch_status = 'updated'");
+    const count = Math.max(0, Number(row?.c || 0));
+    const label = count <= 0 ? '' : count > 99 ? '99' : String(count);
+    Promise.resolve(targetApp.badge(label)).catch(() => {});
+    return label;
+  } catch {
+    return '';
+  }
 }
 
 function isTransientWebViewDisconnect(err) {
@@ -295,8 +393,12 @@ const backendInitializer = createSingleFlightInitializer({
   async build(ctx, app) {
     const targetApp = app || appRef;
     const paths = targetApp ? await targetApp.paths() : null;
+    const startupEnvDir = resolveStartupEnvDataDir({
+      env: tjs.env || {},
+      exePath: tjs.exePath || '',
+    });
     const dataDir = resolveSelfContainedDataDir({
-      envDataDir: tjs.env.CHROME_BAND_DATA_DIR || '',
+      envDataDir: startupEnvDir,
       appPathsData: paths?.data || '',
       exePath: tjs.exePath || '',
       cwd: tjs.cwd || '',
@@ -325,7 +427,7 @@ const backendInitializer = createSingleFlightInitializer({
     const appInfo = targetApp && typeof targetApp.info === 'function'
       ? await targetApp.info().catch(() => null)
       : null;
-    const localAppVersion = String(appInfo?.version || '0.8.6');
+    const localAppVersion = String(appInfo?.version || '0.8.7');
     ctx.appVersion = localAppVersion;
 
     const localBridge = new ExtensionBridge({
@@ -374,11 +476,13 @@ const backendInitializer = createSingleFlightInitializer({
       bridge: localBridge,
       app: targetApp,
       onDataChange: (scope) => {
+        syncTaskbarUnreadBadge(localDb, targetApp);
         if (appRef) appRef.push('data-changed', { scope, at: Date.now() });
       },
     });
     ctx.scanner = localScanner;
     localScanner.start();
+    syncTaskbarUnreadBadge(localDb, targetApp);
 
     const localDocking = targetApp ? new DesktopBandController({ db: localDb, app: targetApp }) : null;
     ctx.docking = localDocking;
@@ -427,7 +531,7 @@ const backendInitializer = createSingleFlightInitializer({
     chromeMemory = ctx.chromeMemory;
     tokenFilePath = ctx.tokenFilePath;
     resolvedDataDir = ctx.resolvedDataDir;
-    resolvedAppVersion = ctx.appVersion || '0.8.6';
+    resolvedAppVersion = ctx.appVersion || '0.8.7';
   },
   cleanup: cleanupInitContext,
 });
@@ -595,6 +699,67 @@ export async function onQuit(app) {
   await shutdownCleanup(app || appRef);
 }
 
+// TinyJS v0.85.0: Handle second launch while already running (e.g. minimized to tray or passed CLI URLs).
+export async function onSecondLaunch(info, app) {
+  const targetApp = app || appRef;
+  await ensureInitialized(targetApp);
+  const { backgroundOnly, storableUrls } = parseSecondLaunchDirective(info);
+
+  if (storableUrls.length > 0 && db) {
+    const stashedItems = [];
+    for (const url of storableUrls) {
+      try {
+        const res = db.stashTab({ url });
+        if (res?.item) stashedItems.push(res.item);
+      } catch {
+        // ignore invalid CLI URL
+      }
+    }
+    if (stashedItems.length > 0) {
+      if (db.getSetting('offline_no_background_network', 'false') !== 'true') {
+        for (const it of stashedItems) {
+          if (it?.id && /^https?:\/\//i.test(it.url || '')) {
+            scanner?.captureOfflineSnapshot(it.id, { background: true }).catch(() => {});
+          }
+        }
+      }
+      targetApp?.push?.('data-changed', { scope: 'inbox', at: Date.now() });
+    }
+  }
+
+  if (backgroundOnly) {
+    return false;
+  }
+
+  isWindowVisible = true;
+  await docking?.resumeIfNeeded().catch(() => {});
+  return true;
+}
+
+// TinyJS v0.85.0: Capture uncaught page/crash/backend errors into self-contained ./data/logs/errors.log,
+// and release Windows AppBar + checkpoint SQLite WAL before fatal exit!
+export async function onError(err, _app) {
+  if (err?.fatal) {
+    try {
+      docking?.cleanup();
+    } catch {
+      // ignore
+    }
+    try {
+      db?.checkpointWal('TRUNCATE');
+    } catch {
+      // ignore
+    }
+  }
+  if (resolvedDataDir) {
+    const allowOverride = Boolean(
+      typeof tjs !== 'undefined' &&
+        (tjs.env?.CHROME_BAND_DATA_DIR || tjs.env?.TINYJS_TEST === '1')
+    );
+    await appendPortableErrorLog(resolvedDataDir, err, { allowAppDataOverride: allowOverride });
+  }
+}
+
 export function onNavigate(info, app) {
   if (info?.kind !== 'crash') return;
   const targetApp = app || appRef;
@@ -686,14 +851,26 @@ export async function onTray(id, app) {
   }
 }
 
+// Matches TinyJS TinyWindowStateEvent ({ win, fullscreen, maximized, minimized, focused, screenId })
+// while staying backward-compatible with legacy { window, state } shapes.
 export function onWindowState(info) {
-  if (info?.window && info.window !== 'main') return;
-  if (info?.state === 'hidden' || info?.state === 'minimized') {
+  const winId = info?.win ?? info?.window ?? 'main';
+  if (winId !== 'main') return;
+  if (info?.minimized === true || info?.state === 'hidden' || info?.state === 'minimized') {
     isWindowVisible = false;
     docking?.suspendAppBar();
-  } else if (info?.state === 'shown' || info?.state === 'normal' || info?.state === 'focused') {
+  } else if (
+    info?.minimized === false ||
+    info?.focused === true ||
+    info?.state === 'shown' ||
+    info?.state === 'normal' ||
+    info?.state === 'focused'
+  ) {
+    const wasHidden = !isWindowVisible;
     isWindowVisible = true;
-    docking?.resumeIfNeeded().catch(() => {});
+    if (wasHidden || info?.state === 'shown' || info?.state === 'normal') {
+      docking?.resumeIfNeeded().catch(() => {});
+    }
   }
 }
 
@@ -1124,6 +1301,7 @@ export const api = {
     if (res.existing?.space === 'bookmark' && bridge.isConnected()) {
       await bridge.flushBookmarkSyncQueue().catch(() => {});
     }
+    syncTaskbarUnreadBadge(db, app);
     app.push('data-changed', { scope: res.existing.space, at: Date.now() });
     return { deleted: true };
   },
@@ -1585,6 +1763,7 @@ export const api = {
     await ensureInitialized(app);
     const cfg = db.getWatchConfig(itemId);
     db.setItemWatchStatus(itemId, cfg?.enabled ? 'watching' : 'idle');
+    syncTaskbarUnreadBadge(db, app);
     app.push('data-changed', { scope: 'scanner', at: Date.now() });
     return { ok: true };
   },
@@ -1910,6 +2089,66 @@ export const api = {
     const result = db.compactAndPrune({ maxSnapshotsPerItem, maxAgeDays });
     app.push('data-changed', { scope: 'storage', at: Date.now() });
     return result;
+  },
+
+  // TinyJS v0.85.0: Capture a native PNG snapshot of a Chrome-Band window into self-contained ./data/logs/
+  async captureDiagnosticSnapshot({ windowId = 'main', reveal = true } = {}, app) {
+    await ensureInitialized(app);
+    if (!resolvedDataDir) throw new Error('Portable data directory not ready');
+    const logsDir = `${resolvedDataDir}/logs`;
+    await tjs.makeDir(logsDir, { recursive: true });
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const cleanWin = String(windowId || 'main').replace(/[^a-zA-Z0-9_-]/g, '');
+    const outPath = `${logsDir}/snapshot-${cleanWin || 'main'}-${stamp}.png`;
+    const handle = (!windowId || windowId === 'main') ? app.win : app.window(windowId);
+    if (!handle || typeof handle.snapshot !== 'function') {
+      throw new Error('Window snapshot requires TinyJS v0.85.0+');
+    }
+    const shot = await handle.snapshot(outPath);
+
+    // Keep at most 5 recent diagnostic snapshots so ./data/logs/ never grows unbounded
+    try {
+      const names = [];
+      const dirIter = await tjs.readDir(logsDir);
+      for await (const ent of dirIter) {
+        if (ent?.name && /^snapshot-.*\.png$/i.test(ent.name)) names.push(ent.name);
+      }
+      names.sort().reverse();
+      for (const oldName of names.slice(5)) {
+        await tjs.remove(`${logsDir}/${oldName}`).catch(() => {});
+      }
+    } catch {
+      // best-effort prune
+    }
+
+    const finalPath = shot?.path || outPath;
+    if (reveal && app?.shell?.reveal) {
+      await app.shell.reveal(finalPath).catch(() => {});
+    }
+    return {
+      ok: true,
+      path: finalPath,
+      width: Number(shot?.width || 0),
+      height: Number(shot?.height || 0),
+    };
+  },
+
+  async openDiagnosticLogs(_params, app) {
+    await ensureInitialized(app);
+    if (!resolvedDataDir) throw new Error('Portable data directory not ready');
+    const logsDir = `${resolvedDataDir}/logs`;
+    const errorLogPath = `${logsDir}/errors.log`;
+    await tjs.makeDir(logsDir, { recursive: true });
+    try {
+      await tjs.stat(errorLogPath);
+    } catch {
+      await tjs.writeFile(errorLogPath, enc.encode('# Chrome-Band self-contained diagnostic error log\n'));
+    }
+    if (app?.shell?.open) {
+      await app.shell.open(logsDir.replace(/\//g, '\\'));
+    }
+    return { ok: true, logsDir, errorLogPath };
   },
 
   async setExpandedFolders({ space, folderIds }, app) {

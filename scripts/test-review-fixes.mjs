@@ -2646,8 +2646,10 @@ await test('v4 M02: build.ps1 refuses publication when unresolved journal exists
   const fakeStage = path.join(tmpBase, 'stage');
   const destDir = path.join(tmpBase, 'dest');
   try {
-    // Build minimal valid staged dist matching build.ps1's declared resource manifest
+    // Build minimal valid staged dist matching build.ps1's declared resource manifest (including TinyJS v0.86.0 app-files/)
     fs.mkdirSync(path.join(fakeStage, 'resources'), { recursive: true });
+    fs.mkdirSync(path.join(fakeStage, 'app-files'), { recursive: true });
+    fs.writeFileSync(path.join(fakeStage, 'app-files', 'entry.js'), '// stub entry\n');
     fs.writeFileSync(path.join(fakeStage, 'chrome-band.exe'), Buffer.alloc(1048576 + 16, 0x41));
     fs.writeFileSync(path.join(fakeStage, 'launcher.exe'), Buffer.alloc(262144 + 16, 0x42));
     const reqResources = [
@@ -2689,6 +2691,7 @@ await test('v4 M02: build.ps1 refuses publication when unresolved journal exists
     // 1. Clean publish succeeds, writes data/.portable, retires journal, preserves user-keep.txt
     const okRun = runPublish();
     assert.equal(okRun.status, 0, `Clean publish failed: ${okRun.stderr || okRun.stdout}`);
+    assert.equal(fs.existsSync(path.join(destDir, 'app-files', 'entry.js')), true, 'Must publish TinyJS v0.86.0 app-files/entry.js');
     assert.equal(fs.existsSync(path.join(destDir, 'data', '.portable')), true);
     assert.equal(fs.existsSync(path.join(destDir, '.swap-journal.json')), false);
     assert.equal(fs.readFileSync(path.join(destDir, 'data', 'user-keep.txt'), 'utf8'), 'keep-me');
@@ -4389,6 +4392,167 @@ await test('v5 M04, M06-M11 & L02: ephemeral port preserves setting, /favicon en
     db.close();
     fs.rmSync(tmpFavDir, { recursive: true, force: true });
   }
+});
+
+// ── TinyJS v0.85.0 Upgrade: onSecondLaunch, onError, WindowState, Taskbar Badge & Test Isolation ─
+await test('v0.8.7 TinyJS v0.85.0 integration: isolates TINYJS_TEST_DATA strictly to dev tjs, parses onSecondLaunch CLI URLs/flags, rotates self-contained onError logs (zero AppData), syncs taskbar unread badge, and handles TinyWindowStateEvent', async () => {
+  const mainSrc = fs.readFileSync(path.join(backendDir, 'main.js'), 'utf8');
+  const helperStart = mainSrc.indexOf('export function resolveStartupEnvDataDir');
+  const helperEnd = mainSrc.indexOf('\nfunction isTransientWebViewDisconnect', helperStart);
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'TinyJS v0.85.0 helpers must exist in main.js');
+  const winStateStart = mainSrc.indexOf('export function onWindowState');
+  const winStateEnd = mainSrc.indexOf('\nexport function onWindowClosed', winStateStart);
+  assert.ok(winStateStart > 0 && winStateEnd > winStateStart, 'onWindowState must exist in main.js');
+
+  const urlHref = new URL('file:///' + path.join(backendDir, 'url.js').replaceAll('\\', '/')).href;
+  const portableHref = new URL('file:///' + path.join(backendDir, 'portable.js').replaceAll('\\', '/')).href;
+  const modSrc = `
+    import { isStorableUrl } from '${urlHref}';
+    import { isOsUserProfileAppDataPath } from '${portableHref}';
+    const enc = new TextEncoder();
+    let db = null;
+    let appRef = null;
+    let isWindowVisible = true;
+    let docking = null;
+    export function __configureWinStateHarness(opts) {
+      isWindowVisible = opts.isWindowVisible;
+      docking = opts.docking;
+    }
+    export function __getIsWindowVisible() { return isWindowVisible; }
+    ${mainSrc.slice(helperStart, helperEnd)}
+    ${mainSrc.slice(winStateStart, winStateEnd)}
+  `;
+  const {
+    resolveStartupEnvDataDir,
+    parseSecondLaunchDirective,
+    formatDiagnosticErrorLine,
+    appendPortableErrorLog,
+    syncTaskbarUnreadBadge,
+    onWindowState,
+    __configureWinStateHarness,
+    __getIsWindowVisible,
+  } = await import('data:text/javascript;base64,' + Buffer.from(modSrc).toString('base64'));
+
+  // 1. TINYJS_TEST_DATA is honored ONLY under dev `tjs` / `tjs.exe` when TINYJS_TEST=1; packaged chrome-band.exe refuses it!
+  assert.equal(
+    resolveStartupEnvDataDir({
+      env: { TINYJS_TEST: '1', TINYJS_TEST_DATA: 'C:\\Temp\\tinyjs-test-123\\data' },
+      exePath: 'C:\\Users\\Alice\\AppData\\Local\\tinyjs\\bin\\tjs.exe',
+    }),
+    'C:\\Temp\\tinyjs-test-123\\data'
+  );
+  assert.equal(
+    resolveStartupEnvDataDir({
+      env: { TINYJS_TEST: '1', TINYJS_TEST_DATA: 'C:\\Users\\Alice\\AppData\\Roaming\\evil' },
+      exePath: 'D:\\Portable\\Chrome-Band\\chrome-band.exe',
+    }),
+    '',
+    'Packaged chrome-band.exe must NEVER honor TINYJS_TEST_DATA'
+  );
+  assert.equal(
+    resolveStartupEnvDataDir({
+      env: { CHROME_BAND_DATA_DIR: 'E:\\PortableOverride' },
+      exePath: 'D:\\Portable\\Chrome-Band\\chrome-band.exe',
+    }),
+    'E:\\PortableOverride'
+  );
+
+  // 2. onSecondLaunch CLI directive parser extracts --minimized/--background and storable http(s) URLs while rejecting non-http schemes
+  const dir1 = parseSecondLaunchDirective({
+    args: ['--background', 'https://ee.example.org/snubber', 'chrome://settings', 'file:///C:/win.ini', 'http://localhost:8080/docs'],
+  });
+  assert.equal(dir1.backgroundOnly, true);
+  assert.deepEqual(dir1.storableUrls, ['https://ee.example.org/snubber', 'http://localhost:8080/docs']);
+  assert.equal(parseSecondLaunchDirective({ args: [] }).backgroundOnly, false);
+
+  // 3. appendPortableErrorLog refuses AppData paths, writes structured TinyErrorInfo entries, and rotates errors.1.log past 256 KB
+  const tmpLogRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-v85-log-'));
+  const nodeFsOps = {
+    makeDir: async (d, o) => { fs.mkdirSync(d, o); },
+    stat: async (p) => fs.statSync(p),
+    readFile: async (p) => new Uint8Array(fs.readFileSync(p)),
+    writeFile: async (p, b) => { fs.writeFileSync(p, b); },
+    copyFile: async (a, b) => { fs.copyFileSync(a, b); },
+  };
+  try {
+    const refusedAppData = await appendPortableErrorLog(
+      'C:\\Users\\Alice\\AppData\\Roaming\\com.chromeband.app',
+      { source: 'backend', fatal: false, message: 'boom' },
+      { allowAppDataOverride: false, fsOps: nodeFsOps }
+    );
+    assert.equal(refusedAppData.written, false);
+    assert.equal(refusedAppData.reason, 'refused-appdata');
+
+    const lineSample = formatDiagnosticErrorLine({
+      source: 'page',
+      fatal: false,
+      window: 'main',
+      name: 'TypeError',
+      message: 'Cannot read x',
+      url: 'file:///app.js',
+      line: 42,
+      column: 7,
+      time: 1700000000000,
+    });
+    assert.match(lineSample, /\[ERROR\] \[page:main\] TypeError: Cannot read x @ file:\/\/\/app\.js:42:7/);
+
+    // Write > 256 KB first, then trigger rotation on next error append
+    const logsSub = path.join(tmpLogRoot, 'logs');
+    fs.mkdirSync(logsSub, { recursive: true });
+    fs.writeFileSync(path.join(logsSub, 'errors.log'), 'X'.repeat(260 * 1024));
+    const rotated = await appendPortableErrorLog(
+      tmpLogRoot,
+      { source: 'crash', fatal: true, window: 'reader', message: 'Renderer exited' },
+      { allowAppDataOverride: true, fsOps: nodeFsOps }
+    );
+    assert.equal(rotated.written, true);
+    assert.equal(fs.existsSync(path.join(logsSub, 'errors.1.log')), true, 'Oversized errors.log must rotate to errors.1.log');
+    const freshContent = fs.readFileSync(path.join(logsSub, 'errors.log'), 'utf8');
+    assert.ok(freshContent.length < 2048, 'Rotated errors.log must start fresh');
+    assert.match(freshContent, /\[FATAL\] \[crash:reader\] Renderer exited/);
+  } finally {
+    fs.rmSync(tmpLogRoot, { recursive: true, force: true });
+  }
+
+  // 4. syncTaskbarUnreadBadge updates Windows taskbar overlay badge ('', '1'..'99') from unread 'updated' count
+  const db = new ChromeBandDB(':memory:');
+  const badgeCalls = [];
+  const fakeApp = { badge: (txt) => { badgeCalls.push(txt); return Promise.resolve(); } };
+  assert.equal(syncTaskbarUnreadBadge(db, fakeApp), '');
+  const it1 = db.stashTab({ url: 'https://ee.example.org/1', title: 'One' }).item;
+  const it2 = db.stashTab({ url: 'https://ee.example.org/2', title: 'Two' }).item;
+  db.setItemWatchStatus(it1.id, 'updated');
+  db.setItemWatchStatus(it2.id, 'updated');
+  assert.equal(syncTaskbarUnreadBadge(db, fakeApp), '2');
+  db.setItemWatchStatus(it1.id, 'watching');
+  db.setItemWatchStatus(it2.id, 'idle');
+  assert.equal(syncTaskbarUnreadBadge(db, fakeApp), '');
+  assert.deepEqual(badgeCalls, ['', '2', '']);
+  db.close();
+
+  // 5. onWindowState handles TinyJS TinyWindowStateEvent ({ win, minimized, focused }) and ignores child windows
+  let suspended = 0;
+  let resumed = 0;
+  __configureWinStateHarness({
+    isWindowVisible: true,
+    docking: {
+      suspendAppBar() { suspended++; },
+      async resumeIfNeeded() { resumed++; },
+    },
+  });
+  // Child window 'reader' minimizing MUST NOT suspend main window's AppBar!
+  onWindowState({ win: 'reader', minimized: true, focused: false, fullscreen: false, maximized: false, screenId: 1 });
+  assert.equal(suspended, 0);
+  assert.equal(__getIsWindowVisible(), true);
+
+  // Main window minimizing suspends AppBar; restoring from taskbar resumes AppBar once!
+  onWindowState({ win: 'main', minimized: true, focused: false, fullscreen: false, maximized: false, screenId: 1 });
+  assert.equal(suspended, 1);
+  assert.equal(__getIsWindowVisible(), false);
+
+  onWindowState({ win: 'main', minimized: false, focused: true, fullscreen: false, maximized: false, screenId: 1 });
+  assert.equal(resumed, 1);
+  assert.equal(__getIsWindowVisible(), true);
 });
 
 if (failures.length > 0) {

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-28
+
+### Upgraded & Added (TinyJS `v0.85.0` → `v0.86.0` Adoption)
+- **Upgraded TinyJS Runtime & Packaging to `v0.86.0` (`app/tinyjs.json`, `scripts/build.ps1`, `scripts/package-portable.ps1`)**:
+  - Raised `minTinyjsVersion` to `"0.86.0"` and updated `scripts/build.ps1`'s journaled atomic swap to validate and publish the new side-by-side **`app-files/`** directory (`#135`) alongside `chrome-band.exe`, `launcher.exe`, `resources/`, and `extension/` — eliminating `~/.tjs/tpk_cache` self-unpacking in the user's home directory on startup.
+  - Added `scripts/package-portable.ps1` (`pnpm run package:portable`) to bundle `app-files/` automatically into `Chrome-Band-vX.Y.Z-windows-portable.zip` (with zero user data), plus `pnpm run clean:cache` (`tinyjs clean-cache`) to purge any legacy `<=0.85` `~/.tjs` copies.
+  - Inherited TinyJS `v0.86.0` per-app portable isolation for backend `localStorage` and `fetch` cookies (`$TJS_HOME` anchored directly inside `./data/` instead of shared `~/.tjs`) and non-ASCII resource filename packaging fixes on Windows.
+- **Upgraded TinyJS `v0.85.0` APIs & Definitions (`app/types/tiny.d.ts`, `app/types/chromeband-api.d.ts`)**:
+  - Raised `minTinyjsVersion` to `"0.85.0"`, refreshed `app/types/tiny.d.ts` via `tinyjs update-project`, and inherited `v0.83.2`–`v0.85.0` runtime improvements: linear-time O(N) large `tiny.api.call` framing (replacing quadratic chunk joining on embeddings & snapshots), WebView2 dropped-file/dragged-link navigation protection (`#133`), `curl.exe` stdin `--config -` header isolation & automatic child cleanup (`v0.84.1`), and native WebView2 DLL installation detection on Windows (`v0.84.2`).
+  - Added typed `TinyApiRegistry` and `TinyEventRegistry` ambient declarations (`app/types/chromeband-api.d.ts`) covering all 82 backend RPC methods and 8 push events.
+- **Second-Launch Handoff, CLI URL Quick-Stash & Docked AppBar Resume (`onSecondLaunch` in `app/src/backend/main.js`)**:
+  - Adopted TinyJS `v0.85.0`'s `onSecondLaunch({ args, cwd }, app)` hook: passing `http(s)` URLs on a second launch (`chrome-band.exe https://...`) stashes them straight into Tab Inbox; passing `--background` / `--minimized` / `--silent` keeps Chrome-Band quietly in the system tray (`return false`); and normal second launches automatically resume any suspended Windows AppBar reservation (`docking.resumeIfNeeded()`).
+- **Self-Contained Portable Error Logging & Fatal Crash Safety (`onError` in `app/src/backend/main.js`)**:
+  - Adopted TinyJS `v0.85.0`'s `onError(err, app)` hook to record uncaught frontend page errors (`source: 'page'`), WebView2 renderer crashes (`source: 'crash'`), and backend errors (`source: 'backend'`) into `./data/logs/errors.log` (strictly self-contained with zero `AppData` writes, auto-rotated to `errors.1.log` at 256 KB).
+  - On fatal backend errors (`err.fatal === true`), releases any active Windows AppBar reservation (`docking.cleanup()`) and truncates the SQLite WAL (`db.checkpointWal('TRUNCATE')`) before exit.
+- **Native UI Snapshot Diagnostics & Windows 11 Taskbar Unread Badge (`app.win.snapshot()`, `app.badge()`)**:
+  - Added **📸 Snapshot** (`captureDiagnosticSnapshot` using `v0.85.0`'s `app.win.snapshot()`) and **📋 Logs** (`openDiagnosticLogs`) buttons in **Settings → Portable Storage & DB Hygiene**, saving up to 5 recent PNG snapshots inside `./data/logs/` and revealing them in Windows Explorer.
+  - Wired native Windows taskbar overlay badges (`app.badge`) to display unread URL Update Scanner counts (`1`–`99`) and clear automatically when marked seen.
+- **End-to-End Live WebView2 Test Suite (`app/test/smoke.test.js`, `pnpm run test:e2e`)**:
+  - Added a real WebView2 + `txiki.js` E2E integration test for `tinyjs test` (`v0.85.0`), isolating `TINYJS_TEST_DATA` strictly to dev `tjs` runs while keeping packaged `chrome-band.exe` locked against `AppData` overrides.
+
+### Fixed
+- **Titlebar Minimize / Taskbar Restore AppBar Sync (`onWindowState` in `app/src/backend/main.js`)**:
+  - Updated `onWindowState(info)` to consume TinyJS's `TinyWindowStateEvent` (`{ win, minimized, focused, fullscreen, maximized, screenId }`), ignoring child `reader` / `preview` window state events while suspending Windows AppBar docking on main-window minimize and resuming it on restore.
+
 ## [0.8.6] - 2026-12-25
 
 ### Added

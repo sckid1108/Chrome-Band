@@ -1,6 +1,6 @@
 {
   "name": "chrome-band-workspace",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "private": true,
   "description": "Chrome-Band portable desktop app (TinyJS) + Chrome MV3 extension",
   "scripts": {
@@ -10,7 +10,10 @@
     "css:all": "pnpm run css:app && pnpm run css:ext",
     "build:app": "pwsh -NoProfile -File scripts/build.ps1 -Mode dev",
     "build:release": "pwsh -NoProfile -File scripts/build.ps1 -Mode release",
-    "test": "node scripts/test-review-fixes.mjs"
+    "package:portable": "pwsh -NoProfile -File scripts/package-portable.ps1",
+    "clean:cache": "tinyjs clean-cache",
+    "test": "node scripts/test-review-fixes.mjs",
+    "test:e2e": "cd app && tinyjs test"
   },
   "devDependencies": {
     "@huggingface/transformers": "^4.3.2",

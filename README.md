@@ -78,7 +78,7 @@ Keeping dozens or hundreds of Google Chrome tabs open consumes gigabytes of RAM,
 - **Windows 10 / 11** (WebView2 Runtime is built into Windows)
 - **Google Chrome** (for the companion MV3 extension)
 - **Node.js 22+** & **pnpm**
-- **[TinyJS CLI v0.83.1+](https://github.com/tarwin/tinyjsapp/releases)** installed on your `PATH`
+- **[TinyJS CLI v0.86.0+](https://github.com/tarwin/tinyjsapp/releases)** installed on your `PATH`
 
 ### 1. Clone & Build Portable Release
 
@@ -93,10 +93,12 @@ This compiles both CSS bundles and builds a clean, self-contained portable folde
 
 ```text
 app/dist/
-├── chrome-band.exe      # Portable desktop executable (no installer, no registry edits)
+├── chrome-band.exe      # Portable desktop executable (no installer, no ~/.tjs unpacking, no registry edits)
+├── launcher.exe         # Native WebView2 window launcher
+├── app-files/           # Plain app JS & HTML files beside the exe (TinyJS v0.86.0+ — required)
 ├── extension/           # Portable Chrome MV3 extension ready to drag-and-drop
 ├── resources/           # Tray icon & packaged offline AI ONNX runtimes/models
-└── data/                # Created on first run (SQLite DB, favicons, custom sounds, pairing token)
+└── data/                # Self-contained portable data (SQLite DB, isolated localStorage/cookies, favicons, logs, sounds)
 ```
 
 ### 2. Launch Chrome-Band & Install the Extension (Guided 1-Click Helper)
@@ -116,8 +118,11 @@ Your token is saved permanently on both sides so Chrome-Band **auto-pairs automa
 ## Development & Testing
 
 ```bash
-# Run the full automated regression suite (R01–R18)
+# Run the full automated regression suite (61 tests)
 pnpm test
+
+# Run the live WebView2 + txiki.js end-to-end desktop test suite (TinyJS v0.85.0)
+pnpm run test:e2e
 
 # Rebuild Tailwind CSS v4 + daisyUI v5 bundles (app + extension)
 pnpm run css:all
@@ -127,6 +132,12 @@ pnpm run build:app
 
 # Build production release binary (DevTools disabled) in isolated staging
 pnpm run build:release
+
+# Package verified portable release archive (includes app-files/, zero user data)
+pnpm run package:portable
+
+# Clean any legacy ~/.tjs unpacked copies from older TinyJS (<=0.85) builds
+pnpm run clean:cache
 ```
 
 ### Project Structure

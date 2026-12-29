@@ -444,9 +444,13 @@
           <span id="modalDbSizeBadge" class="badge badge-xs badge-ghost font-mono">0 KB</span>
         </div>
         <div id="modalStorageSummary" class="text-[11px] opacity-75">Loading storage stats…</div>
-        <div class="flex items-center justify-between gap-2 pt-0.5">
+        <div class="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
           <span class="text-[10px] opacity-65">Auto-capped: ≤5 snaps/link · ≤15 recovery</span>
-          <button id="compactDbBtn" type="button" class="btn btn-outline btn-xs h-6 min-h-0 px-2" title="Prune non-latest snapshots older than 30 days and VACUUM SQLite to reclaim disk space">Compact DB</button>
+          <div class="flex items-center gap-1.5">
+            <button id="captureUiSnapshotBtn" type="button" class="btn btn-outline btn-xs h-6 min-h-0 px-2" title="Capture a PNG screenshot of the Chrome-Band window into ./data/logs/ (TinyJS v0.85.0)">📸 Snapshot</button>
+            <button id="openDiagLogsBtn" type="button" class="btn btn-outline btn-xs h-6 min-h-0 px-2" title="Open the self-contained ./data/logs/ folder containing portable error &amp; crash logs">📋 Logs</button>
+            <button id="compactDbBtn" type="button" class="btn btn-outline btn-xs h-6 min-h-0 px-2" title="Prune non-latest snapshots older than 30 days and VACUUM SQLite to reclaim disk space">Compact DB</button>
+          </div>
         </div>
       </div>
 

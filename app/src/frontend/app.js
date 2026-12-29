@@ -1676,6 +1676,28 @@ $('compactDbBtn')?.addEventListener('click', async () => {
   }
 });
 
+$('captureUiSnapshotBtn')?.addEventListener('click', async () => {
+  $('captureUiSnapshotBtn').disabled = true;
+  try {
+    const res = await tiny.api.call('captureDiagnosticSnapshot', { windowId: 'main', reveal: true });
+    const dim = res?.width && res?.height ? ` (${res.width}×${res.height})` : '';
+    showToast(`Saved UI snapshot${dim} in ./data/logs/`);
+  } catch (err) {
+    showToast(String(err?.message || err), 'error');
+  } finally {
+    $('captureUiSnapshotBtn').disabled = false;
+  }
+});
+
+$('openDiagLogsBtn')?.addEventListener('click', async () => {
+  try {
+    await tiny.api.call('openDiagnosticLogs');
+    showToast('Opened portable ./data/logs/ folder');
+  } catch (err) {
+    showToast(String(err?.message || err), 'error');
+  }
+});
+
 // ── Local AI Settings Handlers (Phase 3.1) ───────────────────────────────────
 
 $('refreshAiStatusBtn')?.addEventListener('click', () => refreshAiStatusUI());

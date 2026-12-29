@@ -3,6 +3,7 @@ param(
   [string]$Mode = 'dev',
   [string]$OutDir = '',
   [switch]$SkipCss,
+  [switch]$SkipTests,
   [string]$StageDistDir = ''
 )
 
@@ -35,7 +36,7 @@ if (-not $StageDistDir) {
   if (($pkgVer -ne $appVer) -or ($pkgVer -ne $extVer)) {
     throw "Version mismatch across manifests: package.json=$pkgVer, app/tinyjs.json=$appVer, extension/manifest.json=$extVer"
   }
-  if ($Mode -eq 'release' -and $env:CHROME_BAND_SKIP_TESTS -ne '1') {
+  if ($Mode -eq 'release' -and (-not $SkipTests) -and $env:CHROME_BAND_SKIP_TESTS -ne '1') {
     Write-Host "==> Running regression test suite before release build (M13)..."
     Push-Location $repoRoot
     try {
@@ -115,6 +116,7 @@ try {
   }
   $stagedExe = Join-Path $stagedDist 'chrome-band.exe'
   $stagedLauncher = Join-Path $stagedDist 'launcher.exe'
+  $stagedAppFiles = Join-Path $stagedDist 'app-files'
   $stagedRes = Join-Path $stagedDist 'resources'
   $repoExt = Join-Path $repoRoot 'extension'
 
@@ -164,6 +166,10 @@ try {
   if (-not (Test-Path $stagedLauncher) -or (Get-Item $stagedLauncher).Length -lt 262144) {
     throw "Staged build verification failed: missing or unexpectedly small launcher.exe at $stagedLauncher (required for TinyJS self-contained portable mode)"
   }
+  $stagedEntryJs = Join-Path $stagedAppFiles 'entry.js'
+  if (-not (Test-Path $stagedAppFiles -PathType Container) -or -not (Test-Path $stagedEntryJs -PathType Leaf) -or (Get-Item $stagedEntryJs).Length -le 0) {
+    throw "Staged build verification failed: missing or incomplete app-files/entry.js at $stagedAppFiles (required by TinyJS v0.86.0+)"
+  }
   foreach ($rel in $requiredResourceFiles) {
     $full = Join-Path $stagedRes $rel
     if (-not (Test-Path $full) -or (Get-Item $full).Length -le 0) {
@@ -205,6 +211,10 @@ try {
   $pendingLauncher = Join-Path $resolvedTargetRoot "launcher.exe.new-$stageId"
   $oldLauncher = Join-Path $resolvedTargetRoot "launcher.exe.old-$stageId"
 
+  $targetAppFiles = Join-Path $resolvedTargetRoot 'app-files'
+  $pendingAppFiles = Join-Path $resolvedTargetRoot "app-files.new-$stageId"
+  $oldAppFiles = Join-Path $resolvedTargetRoot "app-files.old-$stageId"
+
   $targetRes = Join-Path $resolvedTargetRoot 'resources'
   $pendingRes = Join-Path $resolvedTargetRoot "resources.new-$stageId"
   $oldRes = Join-Path $resolvedTargetRoot "resources.old-$stageId"
@@ -218,6 +228,7 @@ try {
   $swapPlan = @(
     @{ Name = 'chrome-band.exe'; Target = $targetExe; Pending = $pendingExe; Backup = $oldExe; IsDir = $false; PriorSha256 = $priorExeHash },
     @{ Name = 'launcher.exe'; Target = $targetLauncher; Pending = $pendingLauncher; Backup = $oldLauncher; IsDir = $false; PriorSha256 = $priorLauncherHash },
+    @{ Name = 'app-files'; Target = $targetAppFiles; Pending = $pendingAppFiles; Backup = $oldAppFiles; IsDir = $true; PriorSha256 = '' },
     @{ Name = 'resources'; Target = $targetRes; Pending = $pendingRes; Backup = $oldRes; IsDir = $true; PriorSha256 = '' },
     @{ Name = 'extension'; Target = $targetExt; Pending = $pendingExt; Backup = $oldExt; IsDir = $true; PriorSha256 = '' }
   )
@@ -258,6 +269,7 @@ try {
     # Phase A: Pre-stage all new artifacts into destination dir without modifying any live artifact
     Copy-Item -Path $stagedExe -Destination $pendingExe -Force
     Copy-Item -Path $stagedLauncher -Destination $pendingLauncher -Force
+    Copy-Item -Path $stagedAppFiles -Destination $pendingAppFiles -Recurse -Force
     Copy-Item -Path $stagedRes -Destination $pendingRes -Recurse -Force
     # Copy ONLY declared extension runtime files (never stray archives or .input.css!)
     New-Item -ItemType Directory -Force -Path $pendingExt | Out-Null
@@ -377,7 +389,7 @@ try {
 
     Write-Host "==> Published verified $Mode build atomically to $resolvedTargetRoot (portable data untouched)."
   } finally {
-    foreach ($p in @($pendingExe, $pendingLauncher, $pendingRes, $pendingExt)) {
+    foreach ($p in @($pendingExe, $pendingLauncher, $pendingAppFiles, $pendingRes, $pendingExt)) {
       if (Test-Path $p) {
         Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
       }
